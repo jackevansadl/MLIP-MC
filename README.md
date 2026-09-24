@@ -4,17 +4,19 @@ ASE framework for Monte Carlo simulations with universal Machine-Learned Interat
 
 ## Overview
 
-MLIP-MC is a Python package for performing Monte Carlo simulations of gas adsorption in porous materials using machine-learned interatomic potentials. The package integrates seamlessly with the ASE (Atomic Simulation Environment) framework and supports MLIP models from **FAIRChem**, **MACE-Torch** and **Orbital** backends.
+MLIP-MC is a Python package for performing Monte Carlo simulations of gas adsorption in porous materials using machine-learned interatomic potentials. The package integrates with the ASE (Atomic Simulation Environment) framework and supports MLIP models from **FAIRChem**, **MACE-Torch**, **Orbital**, **NequIP**, and **SevenNet** backends.
 
 ## Installation
 
 ### Backend Selection
 
-MLIP-MC supports three MLIP backends. You must install one of them:
+MLIP-MC supports five MLIP backends. You must install the backend(s) you use:
 
 - **FAIRChem**: For models trained with FAIRChem (e.g., OC20, OC22 models)
 - **MACE-Torch**: For MACE models (e.g., MACE-MP models)
 - **Orbital**: For Orbital models (e.g. orb_v3_conservative_inf_omat)
+- **NequIP**: For compiled NequIP models such as NequIP-OAM
+- **SevenNet**: For SevenNet checkpoints such as SevenNet-0
 
 ### Install from PyPI (Recommended)
 
@@ -33,6 +35,11 @@ pip install "mlip-mc[mace-torch]"
 **With Orbital backend:**
 ```bash
 pip install "mlip-mc[orb-models]"
+```
+
+**With both revision foundation-model backends:**
+```bash
+pip install "mlip-mc[foundation-models]"
 ```
 
 > **ROCm users:** Install the ROCm version of PyTorch first before installing MLIP-MC:
@@ -104,6 +111,7 @@ mlip_mc \\
 - `--n-trials`: Number of Widom insertion trials (default: 10000)
 - `--checkpoint-interval`: Interval for saving history checkpoints in GCMC (default: 10000)
 - `--model`: Path to MLIP model file **(required)**. Can be a local path or a Hugging Face URI (e.g., `hf://your-org/your-repo` or `hf://your-org/your-repo:model.pt`). When using the `hf://` scheme, files are automatically downloaded and cached. The model format should match your installed backend (FAIRChem `.pt` files or MACE `.model` files).
+- `--backend`: Explicit backend (`fairchem`, `mace-torch`, `orb-models`, `nequip`, or `sevennet`). The default `auto` recognizes NequIP and SevenNet filenames, then falls back to installed-backend detection.
 - `--output-dir`: Output directory (default: results)
 - `--write-trajectory`: Specifies to write out simulation trajectory every `--trajectory-interval` steps (default: False)
 - `--trajectory-interval`: Interval for saving structures into trajectory file (default: 100)
@@ -111,7 +119,27 @@ mlip_mc \\
 - `--gpu-id`: GPU device ID to use (for Widom mode, default: 0, use -1 for CPU)
 - `overwrite_checkpoints`: Specifies to overwrite checkpoint files every `--checkpoint-interval` steps (default: False)
 
+**Performance options** (all measured on Setonix MI250X; see [docs/performance.md](docs/performance.md)):
+- `--energy-only`: Skip force evaluation. Monte Carlo never uses forces, and the force pass adds a backward pass to every model call. Measured 1.19–1.55x faster end to end on GPU with bit-identical uptake. Support varies by backend.
+- `--neighbor-backend`: Neighbour-list implementation, `ase` or `matscipy`, where the backend allows a choice (NequIP). `matscipy` measured 2.4–7.3x faster with bit-identical uptake — the largest single win available here.
+- `--dtype`: Precision for backends exposing it (MACE): `float32` or `float64` (default: `float64`). Not benchmarked here (the measured runs used NequIP, which does not expose it); float32 rounding is ~0.5% of thermal energy, but it changes numerical output, so opting in is deliberate.
+- `--restart-interval`: Steps (GCMC) or trials (Widom) between restart checkpoints. Defaults to 10000 and 1000 respectively. Earlier versions wrote on every accepted move (every trial, in Widom), measured at 6.2 ms per write on Lustre plus gigabytes per run. Pass `1` to restore that behaviour.
+- `--profile`: GCMC mode only. Print a per-component timing breakdown (model call, overlap pre-screen, logging, restart writes) rather than only an aggregate rate. Ignored with a warning in Widom mode.
+
 **Model caching:** When using the `hf://` scheme, downloads are cached under `~/.cache/mlip-mc/<repo>/<filename>` (or a custom directory set via the `MLIP_MC_CACHE` environment variable). Subsequent runs reuse the cached file even when launched from different working directories.
+
+### NequIP-OAM and SevenNet-0 revision benchmark
+
+Download the pinned artifacts and compile NequIP-OAM on the target simulation
+hardware:
+
+```bash
+pip install -e ".[foundation-models,dev]"
+python scripts/prepare_foundation_models.py --device cuda
+```
+
+The exact model provenance, checksums, and MLIP-MC arguments are recorded in
+[`models/foundation/README.md`](models/foundation/README.md).
 
 **Note:** The adsorbate name for EOS (fugacity) calculation is automatically determined:
 - If `--adsorbate-molecule` is provided, that name is used to match with the fugacity table

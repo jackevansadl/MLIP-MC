@@ -92,6 +92,32 @@ class TestMLPWidom:
             
             # Check that file was opened for writing
             assert mock_open.called
+
+    def test_overlap_rejections_have_zero_boltzmann_weight(
+        self, mock_model, atoms_frame, atoms_ads, tmp_path
+    ):
+        """The Widom denominator includes valid and overlap-rejected trials."""
+        widom = MLP_Widom(
+            model=mock_model,
+            atoms_frame=atoms_frame,
+            atoms_ads=atoms_ads,
+            T=300,
+            device='cpu',
+            vdw_radii=vdw_radii,
+            output_dir=str(tmp_path),
+        )
+        widom.stats = {
+            'attempts': 10,
+            'valid_insertions': 3,
+            'vdw_overlaps': 7,
+        }
+        widom._save_results_json([0.0, 0.0, 0.0])
+
+        with open(tmp_path / 'widom_results.json') as handle:
+            data = json.load(handle)
+
+        assert data['average_boltzmann_factor'] == pytest.approx(0.3)
+        assert data['vdw_overlaps'] == 7
     
     def test_print_statistics_empty(self, mock_model, atoms_frame, atoms_ads, capsys):
         """Test statistics printing with no data."""

@@ -1,4 +1,5 @@
 import numpy as np
+import os
 import struct
 from typing import List, Dict, Any
 from ase.units import Pascal, _hplanck, kB, _e, _hbar, _amu
@@ -77,10 +78,144 @@ def random_position(pos, rvecs):
     pos = _random_translation(pos, rvecs)
     return pos
 
+class OverlapChecker:
+    """Vectorised van der Waals overlap test for a rigid framework.
+
+    ``vdw_overlap`` walks every atom in Python and calls ``get_distances`` once
+    per adsorbate atom, so its cost grows with the framework. The framework is
+    rigid, so its positions and radii can be replicated into the 27 nearest
+    periodic images once and queried with a KD-tree; only the adsorbate pairs
+    need per-move work. Results are identical to ``vdw_overlap``.
+    """
+
+    def __init__(self, atoms_frame, vdw, atoms_ads=None):
+        from scipy.spatial import cKDTree
+
+        self.cell = np.asarray(atoms_frame.get_cell(), dtype=float)
+        self.inv_cell = np.linalg.inv(self.cell)
+        frame_radii = np.asarray(vdw, dtype=float)[atoms_frame.get_atomic_numbers()]
+        shifts = np.array([(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)],
+                          dtype=float)
+        positions = atoms_frame.get_positions()
+        self.image_positions = np.concatenate([positions + shift @ self.cell for shift in shifts])
+        self.image_radii = np.tile(frame_radii, len(shifts))
+        self.max_frame_radius = float(frame_radii.max()) if frame_radii.size else 0.0
+        self.tree = cKDTree(self.image_positions)
+
+        # A single shell of images only covers contacts shorter than the cell's
+        # narrowest perpendicular width. That holds comfortably for any real
+        # framework, but not for degenerate cells, so detect the case and
+        # delegate to the reference implementation instead of risking a missed
+        # overlap.
+        volume = abs(np.linalg.det(self.cell))
+        widths = [volume / np.linalg.norm(np.cross(self.cell[i], self.cell[j]))
+                  for i, j in ((1, 2), (2, 0), (0, 1))]
+        radii = np.asarray(vdw, dtype=float)
+        if atoms_ads is not None:
+            guest_reach = float(np.nanmax(radii[atoms_ads.get_atomic_numbers()]))
+        else:
+            guest_reach = float(np.nanmax(radii))
+        self.single_shell_is_sufficient = bool(
+            (self.max_frame_radius + guest_reach) <= min(widths)
+        )
+
+    def _wrap(self, positions):
+        fractional = positions @ self.inv_cell
+        fractional -= np.floor(fractional)
+        return fractional @ self.cell
+
+    def __call__(self, atoms, vdw, n_frame, n_ads, select_ads):
+        if not self.single_shell_is_sufficient:
+            return vdw_overlap(atoms, vdw, n_frame, n_ads, select_ads)
+        positions = atoms.get_positions()
+        numbers = atoms.get_atomic_numbers()
+        radii = np.asarray(vdw, dtype=float)
+        start = n_frame + n_ads * select_ads
+        stop = start + n_ads
+        # Wrapping into the central cell lets the replicated tree stand in for
+        # the minimum-image convention.
+        query = self._wrap(positions[start:stop])
+        query_radii = radii[numbers[start:stop]]
+
+        for point, radius in zip(query, query_radii):
+            for index in self.tree.query_ball_point(point, radius + self.max_frame_radius):
+                separation = np.linalg.norm(self.image_positions[index] - point)
+                if separation < radius + self.image_radii[index]:
+                    return True
+
+        others = np.concatenate([np.arange(n_frame, start), np.arange(stop, len(positions))])
+        if others.size:
+            others = others.astype(int)
+            delta = positions[others][None, :, :] - query[:, None, :]
+            fractional = delta @ self.inv_cell
+            fractional -= np.round(fractional)
+            distances = np.linalg.norm(fractional @ self.cell, axis=2)
+            limits = query_radii[:, None] + radii[numbers[others]][None, :]
+            if (distances < limits).any():
+                return True
+        return False
+
+
+class BufferedEventLog:
+    """Append fixed-size binary records without reopening the file each time.
+
+    The previous code called ``open(path, "ab")`` for every logged event. Here
+    one handle stays open and records are flushed in blocks, so a crash loses
+    at most ``flush_interval`` records rather than corrupting the file.
+    """
+
+    def __init__(self, path, flush_interval=256):
+        self.path = Path(path)
+        self.flush_interval = max(1, int(flush_interval))
+        self._handle = None
+        self._pending = 0
+
+    def _open(self):
+        if self._handle is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._handle = open(self.path, "ab")
+        return self._handle
+
+    def write(self, payload: bytes) -> None:
+        handle = self._open()
+        handle.write(payload)
+        self._pending += 1
+        if self._pending >= self.flush_interval:
+            self.flush()
+
+    def flush(self) -> None:
+        """Push buffered records to the operating system.
+
+        Deliberately not ``fsync``: that would cost a synchronous round trip on
+        every call, and on a parallel filesystem the legacy per-accepted-move
+        checkpointing path would then be slower than the unbuffered code this
+        replaces. A plain flush survives process death (timeout, exception,
+        signal), which is the common failure mode. Readers reconcile a log that
+        is shorter than its restart counter rather than assuming durability.
+        """
+        if self._handle is not None and self._pending:
+            self._handle.flush()
+            self._pending = 0
+
+    def close(self) -> None:
+        """Flush and fsync, then release the handle."""
+        self.flush()
+        if self._handle is not None:
+            os.fsync(self._handle.fileno())
+            self._handle.close()
+            self._handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
+
 def vdw_overlap(atoms, vdw, n_frame, n_ads, select_ads):
     """
     Check for van der Waals overlap between adsorbate and framework.
-    
+
     Parameters
     ----------
     atoms : ase.Atoms
@@ -403,6 +538,79 @@ def read_binary_log(log_path: str) -> List[Dict[str, Any]]:
     return data
 
 
+# Widom log format 2. The framework is rigid, so storing its coordinates on
+# every insertion repeated identical data (~99% of each record). Format 2 keeps
+# only the inserted molecule and writes the framework once to a sidecar file.
+WIDOM_LOG_MAGIC = b"MLIPMCW2"
+WIDOM_LOG_HEADER = struct.Struct("=8sii")
+
+
+def widom_sidecar_path(log_path) -> Path:
+    """Path of the framework sidecar belonging to a format-2 Widom log."""
+    log_path = Path(log_path)
+    return log_path.with_name(log_path.stem + "_framework.extxyz")
+
+
+def widom_record_dtype(n_ads: int) -> np.dtype:
+    """Structured dtype of one format-2 Widom record for ``n_ads`` guest atoms."""
+    return np.dtype({
+        "names": ["trial", "adsorption_energy", "total_energy", "positions"],
+        "formats": ["=i4", "=f8", "=f8", ("=f8", (n_ads, 3))],
+        "offsets": [0, 8, 16, 24],
+        "itemsize": 24 + 24 * n_ads,
+    })
+
+
+def _read_widom_log_v2(log_path: Path) -> List[Dict[str, Any]]:
+    """Read a format-2 Widom log, rebuilding structures from the sidecar."""
+    from ase import Atoms
+    from ase.io import read as ase_read
+
+    with open(log_path, "rb") as handle:
+        magic, version, n_ads = WIDOM_LOG_HEADER.unpack(handle.read(WIDOM_LOG_HEADER.size))
+        if magic != WIDOM_LOG_MAGIC or version != 2:
+            raise ValueError(f"Unrecognised Widom log header in {log_path}")
+        payload = handle.read()
+
+    dtype = widom_record_dtype(n_ads)
+    if len(payload) % dtype.itemsize:
+        # Tolerate a torn final record from an interrupted job.
+        payload = payload[: len(payload) - (len(payload) % dtype.itemsize)]
+    records = np.frombuffer(payload, dtype=dtype)
+
+    sidecar = widom_sidecar_path(log_path)
+    if not sidecar.exists():
+        raise FileNotFoundError(
+            f"Format-2 Widom log needs its framework sidecar: {sidecar}"
+        )
+    framework = ase_read(sidecar)
+    frame_numbers = framework.get_atomic_numbers()
+    frame_positions = framework.get_positions()
+    cell = framework.get_cell()
+    # extxyz round-trips a multi-value info field as an array but a single value
+    # as a scalar, so a monatomic adsorbate arrives 0-dimensional.
+    guest_numbers = np.atleast_1d(
+        np.asarray(framework.info.get("guest_numbers", [0] * n_ads), dtype=int)
+    )
+    if guest_numbers.size != n_ads:
+        raise ValueError(
+            f"Sidecar declares {guest_numbers.size} guest atom(s) but the log "
+            f"header says {n_ads}: {sidecar}"
+        )
+
+    data = []
+    for record in records:
+        numbers = np.concatenate([frame_numbers, guest_numbers])
+        positions = np.concatenate([frame_positions, record["positions"]])
+        data.append({
+            "trial": int(record["trial"]),
+            "adsorption_energy": float(record["adsorption_energy"]),
+            "total_energy": float(record["total_energy"]),
+            "atoms": Atoms(numbers=numbers, positions=positions, cell=cell, pbc=True),
+        })
+    return data
+
+
 def read_widom_binary_log(log_path: str) -> List[Dict[str, Any]]:
     """
     Read binary log file from Widom insertion simulation and return list of records with trajectory data.
@@ -431,9 +639,18 @@ def read_widom_binary_log(log_path: str) -> List[Dict[str, Any]]:
     >>> first_structure = data[0]['atoms']
     """
     from ase import Atoms
-    
+
+    # Format 2 files start with a magic marker; anything else is the original
+    # layout that stored the whole structure in every record.
+    try:
+        with open(log_path, "rb") as probe:
+            if probe.read(len(WIDOM_LOG_MAGIC)) == WIDOM_LOG_MAGIC:
+                return _read_widom_log_v2(Path(log_path))
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Log file not found: {log_path}")
+
     data = []
-    
+
     try:
         with open(log_path, "rb") as f:
             while True:
@@ -441,7 +658,7 @@ def read_widom_binary_log(log_path: str) -> List[Dict[str, Any]]:
                 header_bytes = f.read(struct.calcsize("iddi"))
                 if len(header_bytes) < struct.calcsize("iddi"):
                     break
-                
+
                 trial, adsorption_energy, total_energy, n_atoms = struct.unpack("iddi", header_bytes)
                 
                 # Read atomic numbers

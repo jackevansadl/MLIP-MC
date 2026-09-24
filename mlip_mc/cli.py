@@ -11,7 +11,7 @@ import argparse
 import multiprocessing as mp
 import traceback
 from typing import Union, List
-from .main import run_gcmc, run_widom
+from .main import BACKEND_CHOICES, run_gcmc, run_widom
 
 
 def parse_pressures(pressure_str: str) -> Union[float, List[float]]:
@@ -100,6 +100,8 @@ Examples:
                         help='Number of Widom insertion trials (default: 10000)')
     parser.add_argument('--model', type=str, required=True,
                         help='Path to MLIP model file (required). Can be a local path or Hugging Face URI (e.g., hf://your-org/your-repo).')
+    parser.add_argument('--backend', choices=BACKEND_CHOICES, default='auto',
+                        help='MLIP backend (default: infer from model path, then auto-detect)')
     parser.add_argument('--hf-token', type=str, default=None,
                         help='Hugging Face authentication token (optional, uses cached token if available)')
     parser.add_argument('--output-dir', type=str, default='results',
@@ -112,6 +114,24 @@ Examples:
                         help='Write trajectory files')
     parser.add_argument('--trajectory-interval', type=int, default=100,
                         help='Interval for writing structures (default: 100)')
+    parser.add_argument('--profile', action='store_true',
+                        help='GCMC mode only: print a per-component timing breakdown '
+                             '(model call, overlap pre-screen, logging, restart writes) '
+                             'instead of only s/step.')
+    parser.add_argument('--restart-interval', type=int, default=None,
+                        help='Trials/steps between restart checkpoints. Writing every '
+                             'accepted move (the old behaviour) costs ~1.5 ms/step and '
+                             'gigabytes of JSON. Default: 10000 for GCMC, 1000 for Widom.')
+    parser.add_argument('--energy-only', action='store_true',
+                        help='Skip force evaluation. Monte Carlo never uses forces; this is '
+                             'typically 2-4x faster and leaves results unchanged.')
+    parser.add_argument('--neighbor-backend', choices=['ase', 'matscipy'], default=None,
+                        help='Neighbour-list implementation where the backend supports it '
+                             '(NequIP). matscipy is 2-3x faster than the ASE default.')
+    parser.add_argument('--dtype', choices=['float32', 'float64'], default='float64',
+                        help='Precision for backends exposing it (MACE). float32 is ~2x '
+                             'faster with rounding far below thermal energy, but changes '
+                             'numerical output, so float64 remains the default.')
     parser.add_argument('--overwrite-checkpoints', action='store_true',
                         help='Write trajectory files')
     return parser.parse_args()
@@ -134,6 +154,7 @@ def main() -> None:
     
     # Handle GPU ID for Widom mode
     gpu_id = args.gpu_id if args.gpu_id >= 0 else 'cpu'
+
     
     # Run simulation based on mode
     try:
@@ -141,6 +162,9 @@ def main() -> None:
             # Widom insertion mode
             if args.pressures is not None:
                 print("WARNING: --pressures is ignored in Widom mode", file=sys.stderr)
+            if args.profile:
+                print("WARNING: --profile is implemented for GCMC mode only and is "
+                      "ignored in Widom mode", file=sys.stderr)
             
             run_widom(
                 adsorbent_path=args.adsorbent,
@@ -151,7 +175,13 @@ def main() -> None:
                 model_path=args.model,
                 output_dir=args.output_dir,
                 hf_token=args.hf_token,
-                gpu_id=gpu_id
+                gpu_id=gpu_id,
+                backend=args.backend,
+                restart_interval=(args.restart_interval
+                                  if args.restart_interval is not None else 1000),
+                energy_only=args.energy_only,
+                neighbor_backend=args.neighbor_backend,
+                dtype=args.dtype,
             )
         else:
             # GCMC mode
@@ -182,8 +212,13 @@ def main() -> None:
                 write_trajectory=args.write_trajectory,
                 trajectory_interval=args.trajectory_interval,
                 overwrite_checkpoints=args.overwrite_checkpoints,
-
-
+                backend=args.backend,
+                restart_interval=(args.restart_interval
+                                  if args.restart_interval is not None else 10000),
+                energy_only=args.energy_only,
+                neighbor_backend=args.neighbor_backend,
+                dtype=args.dtype,
+                profile=args.profile,
             )
     except Exception as e:
         print(f"\nERROR: {e}", file=sys.stderr)
@@ -193,4 +228,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

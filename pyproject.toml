@@ -27,6 +27,9 @@ dev = ["pytest"]
 fairchem = ["fairchem-core"]
 mace-torch = ["mace-torch"]
 orb-models = ["orb-models"]
+nequip = ["nequip>=0.18,<0.19"]
+sevennet = ["sevenn>=0.13,<0.14"]
+foundation-models = ["nequip==0.18.0", "sevenn==0.13.0"]
 
 [project.scripts]
 mlip_mc = "mlip_mc.cli:main"

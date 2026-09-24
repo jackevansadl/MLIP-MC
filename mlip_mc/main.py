@@ -44,6 +44,14 @@ from ase.data import vdw_radii
 
 
 DEFAULT_HF_FILENAME = "model.pt"
+BACKEND_CHOICES = (
+    "auto",
+    "fairchem",
+    "mace-torch",
+    "orb-models",
+    "nequip",
+    "sevennet",
+)
 # Cache root directory: use MLIP_MC_CACHE env var if set, otherwise ~/.cache/mlip-mc
 _cache_dir = os.environ.get("MLIP_MC_CACHE")
 if _cache_dir:
@@ -308,86 +316,248 @@ def _format_device_str(gpu_id: Union[int, str]) -> str:
     return f"GPU {gpu_id}" if isinstance(gpu_id, int) else "CPU"
 
 
-def _detect_backend() -> str:
+def _infer_backend_from_model_path(model_path: Optional[str]) -> Optional[str]:
+    """Infer unambiguous backends from their model filename conventions."""
+    if not model_path:
+        return None
+
+    name = Path(model_path).name.lower()
+    if name.endswith((".nequip.pt2", ".nequip.pth", ".nequip.zip")):
+        return "nequip"
+    if "sevennet" in name and name.endswith(".pth"):
+        return "sevennet"
+    return None
+
+
+def _detect_backend(
+    backend: Optional[str] = None,
+    model_path: Optional[str] = None,
+) -> str:
     """
-    Detect which MLIP backend is available.
+    Select an installed MLIP backend.
+
+    An explicit backend always wins. Otherwise, unambiguous NequIP and
+    SevenNet filenames are recognized before falling back to the historical
+    first-installed-backend behavior.
     
     Returns
     -------
     str
-        'fairchem', 'mace-torch', or 'orb-models', raises ImportError if none is available
+        Name of the selected backend. Raises ImportError if it is unavailable.
     """
-    try:
-        import fairchem.core
-        return 'fairchem'
-    except ImportError:
-        pass
-    
-    try:
-        from mace.calculators import mace_mp
-        return 'mace-torch'
-    except ImportError:
-        pass
-    
-    try:
-        from orb_models.forcefield import pretrained
-        from orb_models.forcefield.calculator import ORBCalculator
-        return 'orb-models'
-    except ImportError:
-        pass
+    requested = backend or "auto"
+    if requested not in BACKEND_CHOICES:
+        raise ValueError(
+            f"Unknown backend: {requested}. Choose one of: "
+            f"{', '.join(BACKEND_CHOICES)}"
+        )
+
+    if requested == "auto":
+        requested = _infer_backend_from_model_path(model_path) or "auto"
+
+    installers = {
+        "fairchem": "pip install 'mlip-mc[fairchem]'",
+        "mace-torch": "pip install 'mlip-mc[mace-torch]'",
+        "orb-models": "pip install 'mlip-mc[orb-models]'",
+        "nequip": "pip install 'mlip-mc[nequip]'",
+        "sevennet": "pip install 'mlip-mc[sevennet]'",
+    }
+
+    def is_available(candidate: str) -> bool:
+        try:
+            if candidate == "fairchem":
+                import fairchem.core  # noqa: F401
+            elif candidate == "mace-torch":
+                from mace.calculators import mace_mp  # noqa: F401
+            elif candidate == "orb-models":
+                from orb_models.forcefield import pretrained  # noqa: F401
+                from orb_models.forcefield.calculator import ORBCalculator  # noqa: F401
+            elif candidate == "nequip":
+                from nequip.integrations.ase import NequIPCalculator  # noqa: F401
+            elif candidate == "sevennet":
+                from sevenn.calculator import SevenNetCalculator  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+    if requested != "auto":
+        if is_available(requested):
+            return requested
+        raise ImportError(
+            f"Requested MLIP backend '{requested}' is not installed.\n"
+            f"Install it with: {installers[requested]}"
+        )
+
+    for candidate in ("fairchem", "mace-torch", "orb-models", "nequip", "sevennet"):
+        if is_available(candidate):
+            return candidate
     
     raise ImportError(
         "No MLIP backend found. Please install one of:\n"
         "  pip install mlip-mc[fairchem]\n"
         "  pip install mlip-mc[mace-torch]\n"
-        "  pip install mlip-mc[orb-models]"
+        "  pip install mlip-mc[orb-models]\n"
+        "  pip install mlip-mc[nequip]\n"
+        "  pip install mlip-mc[sevennet]"
     )
 
 
-def _load_model(model_path: str, device: str, backend: Optional[str] = None) -> Any:
+class _EnergyOnlyCalculator:
+    """Wrap an ASE calculator so only the energy is ever requested.
+
+    Monte Carlo never uses forces, but most MLIP calculators compute them by
+    default via a second (backward) pass. Where a backend cannot skip that pass
+    internally, running under ``torch.no_grad()`` avoids it.
+
+    A *conservative* model derives forces as the gradient of the energy, so
+    disabling autograd can make its own ``calculate`` raise. The first such
+    failure is caught, reported once, and the wrapper then transparently passes
+    everything through -- a lost speedup is acceptable, a crashed production run
+    is not.
+    """
+
+    def __init__(self, calculator):
+        self._calculator = calculator
+        self._no_grad_works = True
+
+    def __getattr__(self, name):
+        # Only reached for attributes this wrapper does not define itself.
+        return getattr(self._calculator, name)
+
+    def _run(self, method, *args, **kwargs):
+        import torch
+        if not self._no_grad_works:
+            return method(*args, **kwargs)
+        try:
+            with torch.no_grad():
+                return method(*args, **kwargs)
+        except RuntimeError as error:
+            self._no_grad_works = False
+            warnings.warn(
+                f"energy-only inference is unavailable for "
+                f"{type(self._calculator).__name__} ({error}); this backend "
+                f"appears to need autograd even for energies. Continuing with "
+                f"forces enabled -- expect no speedup from --energy-only.",
+                RuntimeWarning,
+            )
+            return method(*args, **kwargs)
+
+    def get_potential_energy(self, atoms=None, **kwargs):
+        return self._run(self._calculator.get_potential_energy, atoms=atoms, **kwargs)
+
+    def calculate(self, *args, **kwargs):
+        return self._run(self._calculator.calculate, *args, **kwargs)
+
+
+def _mace_energy_only(calc):
+    """Make MACE skip its force backward pass.
+
+    ``MACECalculator`` passes ``compute_force`` to the model on every call and
+    then unconditionally does ``out["forces"].detach()``, so the flag cannot be
+    set from outside and forces cannot simply be absent. Each model's ``forward``
+    is therefore wrapped to force ``compute_force=False`` and to substitute a
+    NaN-filled forces tensor: Monte Carlo never reads forces, and NaN makes any
+    other consumer fail visibly instead of trusting silent zeros.
+    """
+    import torch
+
+    models = getattr(calc, "models", None)
+    if not models:
+        warnings.warn(
+            "energy-only inference requested but this MACE calculator exposes no "
+            "models to patch; continuing with forces enabled.",
+            RuntimeWarning,
+        )
+        return calc
+
+    for model in models:
+        if getattr(model, "_mlip_mc_energy_only", False):
+            continue  # already patched
+        original_forward = model.forward
+
+        def energy_only_forward(data, *args, _forward=original_forward, **kwargs):
+            kwargs["compute_force"] = False
+            kwargs.pop("compute_virials", None)
+            kwargs.pop("compute_stress", None)
+            out = _forward(data, *args, compute_virials=False, compute_stress=False,
+                           **kwargs)
+            if out.get("forces") is None:
+                positions = data["positions"]
+                out["forces"] = torch.full_like(positions, float("nan"))
+            return out
+
+        model.forward = energy_only_forward
+        model._mlip_mc_energy_only = True
+    return calc
+
+
+def _load_model(
+    model_path: str,
+    device: str,
+    backend: Optional[str] = None,
+    energy_only: bool = False,
+    neighbor_backend: Optional[str] = None,
+    dtype: str = 'float64',
+) -> Any:
     """
     Load an MLIP model using the appropriate backend.
-    
+
     Parameters
     ----------
     model_path : str
-        Path to the model file (local path or HuggingFace repo).
-        For ORB models, this should be the path to the weights checkpoint file.
+        Path to the model checkpoint.
     device : str
-        Device to use ('cuda' or 'cpu')
+        ``'cuda'`` or ``'cpu'``.
     backend : str, optional
-        Backend to use ('fairchem', 'mace-torch', or 'orb-models'). If None, auto-detects.
-    
+        Explicit backend name; inferred when omitted.
+    energy_only : bool, optional
+        Skip force evaluation. Monte Carlo only needs energies, and the force
+        pass roughly doubles the cost of a call. Verified to leave GCMC results
+        unchanged for NequIP; see docs/performance.md.
+    neighbor_backend : str, optional
+        Neighbour-list implementation, where the backend supports selecting one
+        (e.g. ``'matscipy'`` for NequIP via ``NEQUIP_NL``). ``matscipy`` is
+        substantially faster than the ASE default.
+    dtype : str, optional
+        Floating-point precision for backends that expose it (MACE). ``float32``
+        is roughly twice as fast; its rounding is far below thermal energy, but
+        it changes numerical output so ``float64`` remains the default.
+
     Returns
     -------
     Any
-        ASE calculator instance (FAIRChemCalculator, mace_mp, or ORBCalculator)
+        ASE calculator instance for the selected backend.
     """
     if backend is None:
-        backend = _detect_backend()
-    
+        backend = _detect_backend(model_path=model_path)
+
+    # Must be set before the backend imports, since it is read at import time.
+    if neighbor_backend:
+        os.environ['NEQUIP_NL'] = neighbor_backend
+
     if backend == 'fairchem':
         from fairchem.core import FAIRChemCalculator
         from fairchem.core.units.mlip_unit import load_predict_unit
-        
+
         predictor = load_predict_unit(model_path, device=device)
         model = FAIRChemCalculator(predictor, task_name="odac")
-        return model
-    
+        return _EnergyOnlyCalculator(model) if energy_only else model
+
     elif backend == 'mace-torch':
         from mace.calculators import mace_mp
-        
+
         # MACE uses 'cuda' or 'cpu' for device, same as fairchem
-        # Convert device string if needed (should already be 'cuda' or 'cpu')
         mace_device = device if device in ('cuda', 'cpu') else 'cpu'
-        
+
         model = mace_mp(
             model=model_path,
-            default_dtype="float64",
+            default_dtype=dtype,
             device=mace_device
         )
+        if energy_only:
+            model = _mace_energy_only(model)
         return model
-    
+
     elif backend == 'orb-models':
         from orb_models.forcefield import pretrained
         from orb_models.forcefield.calculator import ORBCalculator
@@ -412,8 +582,31 @@ def _load_model(model_path: str, device: str, backend: Optional[str] = None) -> 
             )
 
         calc = ORBCalculator(orbff, device=device)
-        return calc
-    
+        return _EnergyOnlyCalculator(calc) if energy_only else calc
+
+    elif backend == 'nequip':
+        if str(model_path).endswith('.nequip.zip'):
+            raise ValueError(
+                "NequIP package files must be compiled for the target device "
+                "before inference. Run scripts/prepare_foundation_models.py "
+                f"--device {device}, then pass the generated .nequip.pt2 file."
+            )
+
+        from nequip.integrations.ase import NequIPCalculator
+
+        calc = NequIPCalculator.from_compiled_model(
+            compile_path=model_path,
+            device=device,
+            chemical_species_to_atom_type_map=True,
+        )
+        return _EnergyOnlyCalculator(calc) if energy_only else calc
+
+    elif backend == 'sevennet':
+        from sevenn.calculator import SevenNetCalculator
+
+        calc = SevenNetCalculator(model=model_path, device=device)
+        return _EnergyOnlyCalculator(calc) if energy_only else calc
+
     else:
         raise ValueError(f"Unknown backend: {backend}")
 
@@ -435,6 +628,12 @@ def run_single_pressure(
     write_trajectory: bool = False,
     trajectory_interval: int = 100,
     overwrite_checkpoints: bool = False,
+    backend: Optional[str] = None,
+    restart_interval: int = 10000,
+    energy_only: bool = False,
+    neighbor_backend: Optional[str] = None,
+    dtype: str = 'float64',
+    profile: bool = False,
 ) -> None:
     """
     Run GCMC simulation for a single pressure point on a specific GPU.
@@ -492,11 +691,13 @@ def run_single_pressure(
         else:
             device = 'cpu'
         
-        # 4. Detect backend and load model
-        backend = _detect_backend()
+        # 4. Select backend and load model
+        backend = _detect_backend(backend=backend, model_path=model_path)
         device_str = _format_device_str(gpu_id)
         print(f"  [{device_str}] Using backend: {backend}")
-        model = _load_model(model_path, device=device, backend=backend)
+        model = _load_model(model_path, device=device, backend=backend,
+                            energy_only=energy_only, neighbor_backend=neighbor_backend,
+                            dtype=dtype)
         
         P = P_bar * bar
         print(f"  [{device_str}] Starting simulation at P = {P_bar:g} bar", flush=True)
@@ -533,103 +734,27 @@ def run_single_pressure(
             checkpoint_interval=checkpoint_interval,
             write_trajectory=write_trajectory,
             trajectory_interval=trajectory_interval,
-            overwrite_checkpoints=overwrite_checkpoints
+            overwrite_checkpoints=overwrite_checkpoints,
+            restart_interval=restart_interval,
+            profile=profile
         )
         
         print(f"  [{device_str}] Running {n_total_steps} steps...")
         gcmc.run(N=n_total_steps)
         
-        log_file_bin = os.path.join(output_dir, f"log_{P/bar:.4f}bar.bin")
-        results_file_npz = os.path.join(output_dir, f"results_{P/bar:.4f}bar.npz")
-        results_file_json = os.path.join(output_dir, f"results_{P/bar:.4f}bar.json")
-        
-        uptake_data = []
-        energy_data = []
-        
-        if os.path.exists(log_file_bin):
-            log_data = _read_binary_log(log_file_bin)
-            uptake_data = [d['uptake'] for d in log_data if d['step'] > n_equilibration_steps]
-            energy_data = [d['interaction_energy'] for d in log_data if d['step'] > n_equilibration_steps]
-            
-            if not uptake_data:
-                uptake_data = [d['uptake'] for d in log_data]
-                energy_data = [d['interaction_energy'] for d in log_data]
-            
-            if uptake_data:
-                avg_uptake = np.mean(uptake_data)
-                std_uptake = np.std(uptake_data)
-                avg_energy = np.mean([e for e in energy_data if e != 0]) if any(e != 0 for e in energy_data) else 0.0
-                
-                device_str = _format_device_str(gpu_id)
-                print(f"  [{device_str}] Completed P = {P_bar:g} bar: Uptake = {avg_uptake:.3f} ± {std_uptake:.3f}", flush=True)
-                
-                # Return results via queue
-                result_queue.put({
-                    'pressure': P_bar,
-                    'uptake': avg_uptake,
-                    'uptake_std': std_uptake,
-                    'energy': avg_energy
-                })
-            else:
-                 device_str = _format_device_str(gpu_id)
-                 print(f"  [{device_str}] Warning: No valid data found in log for P = {P_bar:g} bar", flush=True)
-                 result_queue.put({
-                    'pressure': P_bar,
-                    'uptake': None,
-                    'uptake_std': None,
-                    'energy': None
-                 })
-                 
-        elif os.path.exists(results_file_npz):
-            data = np.load(results_file_npz)
-            uptake_data = data['uptake'][n_equilibration_steps:]
-            energy_data = data['interaction_energy'][n_equilibration_steps:]
-            data.close()
-            
-            avg_uptake = np.mean(uptake_data)
-            std_uptake = np.std(uptake_data)
-            avg_energy = np.mean([e for e in energy_data if e != 0]) if any(e != 0 for e in energy_data) else 0.0
-            
-            device_str = _format_device_str(gpu_id)
-            print(f"  [{device_str}] Completed P = {P_bar:g} bar: Uptake = {avg_uptake:.3f} ± {std_uptake:.3f}", flush=True)
-            
-            # Return results via queue
-            result_queue.put({
-                'pressure': P_bar,
-                'uptake': avg_uptake,
-                'uptake_std': std_uptake,
-                'energy': avg_energy
-            })
-        elif os.path.exists(results_file_json):
-            with open(results_file_json, 'r') as f:
-                results = json.load(f)
-            
-            uptake_data = results['uptake'][n_equilibration_steps:]
-            energy_data = results['interaction_energy'][n_equilibration_steps:]
-            
-            avg_uptake = np.mean(uptake_data)
-            std_uptake = np.std(uptake_data)
-            avg_energy = np.mean([e for e in energy_data if e != 0]) if any(e != 0 for e in energy_data) else 0.0
-            
-            device_str = _format_device_str(gpu_id)
-            print(f"  [{device_str}] Completed P = {P_bar:g} bar: Uptake = {avg_uptake:.3f} ± {std_uptake:.3f}", flush=True)
-            
-            # Return results via queue
-            result_queue.put({
-                'pressure': P_bar,
-                'uptake': avg_uptake,
-                'uptake_std': std_uptake,
-                'energy': avg_energy
-            })
-        else:
-            device_str = _format_device_str(gpu_id)
-            print(f"  [{device_str}] Warning: Results file not found for P = {P_bar:g} bar", flush=True)
-            result_queue.put({
-                'pressure': P_bar,
-                'uptake': None,
-                'uptake_std': None,
-                'energy': None
-            })
+        from mlip_mc.src.gcmc_statistics import production_summary
+
+        summary = production_summary(output_dir, P_bar, n_equilibration_steps)
+        device_str = _format_device_str(gpu_id)
+        print(
+            f"  [{device_str}] Completed P = {P_bar:g} bar: "
+            f"Uptake = {summary['uptake']:.6g}, "
+            f"standard deviation = {summary['uptake_std']:.6g} "
+            f"({summary['production_attempts']} attempted production steps)",
+            flush=True,
+        )
+        result_queue.put(summary)
+
     except Exception as e:
         device_str = _format_device_str(gpu_id)
         print(f"  [{device_str}] ERROR in simulation at P = {P_bar:g} bar: {e}", file=sys.stderr, flush=True)
@@ -664,7 +789,13 @@ def run_gcmc(
     checkpoint_interval: int = 10000,
     write_trajectory: bool = False,
     trajectory_interval : int = 100,
-    overwrite_checkpoints : bool = False
+    overwrite_checkpoints : bool = False,
+    backend: Optional[str] = None,
+    restart_interval: int = 10000,
+    energy_only: bool = False,
+    neighbor_backend: Optional[str] = None,
+    dtype: str = 'float64',
+    profile: bool = False,
 ) -> Dict[str, Any]:
     """
     Run GCMC isotherm simulation for gas adsorption in a porous material.
@@ -698,6 +829,10 @@ def run_gcmc(
         Hugging Face authentication token. If None, uses cached token or prompts for login
     checkpoint_interval : int, optional
         Interval for saving checkpoints (default: 1000)
+    backend : str, optional
+        Explicit model backend. Use ``nequip`` or ``sevennet`` for the
+        foundation-model benchmark. If omitted, unambiguous filenames are
+        inferred before falling back to installed-backend detection.
     
     Returns
     -------
@@ -735,12 +870,8 @@ def run_gcmc(
         n_gpus = 0
         _print_warning("No GPUs available, using CPU")
 
-    # Detect backend once in the parent process so we can make backend-aware
-    # decisions about how to interpret model paths (e.g., which defaults or
-    # Hugging Face models are applicable).
-    backend = _detect_backend()
-
     model_path, hf_repo_id, hf_model_filename, is_hf = _resolve_model_spec(model_path)
+    backend = _detect_backend(backend=backend, model_path=model_path)
 
     _print_subsection("Model Configuration")
 
@@ -787,6 +918,9 @@ def run_gcmc(
                 )
         else:
             _print_info("Model Status", f"Using local model at {model_path}")
+
+    if model_path is not None:
+        model_path = str(Path(model_path).expanduser().resolve())
     
     _print_subsection("Structure Loading")
     if not os.path.exists(adsorbent_path):
@@ -868,7 +1002,8 @@ def run_gcmc(
             P_bar, temperature, model_path, atoms_frame, atoms_ads,
             n_equilibration_steps, n_production_steps, n_total_steps,
             gpu_id, result_queue, adsorbate_name, output_dir, checkpoint_interval, 
-            write_trajectory, trajectory_interval, overwrite_checkpoints
+            write_trajectory, trajectory_interval, overwrite_checkpoints, backend,
+            restart_interval, energy_only, neighbor_backend, dtype, profile
         ))
         p.start()
         active_processes.append(p)
@@ -906,6 +1041,8 @@ def run_gcmc(
                 print(f"    Error: {r['error']}", file=sys.stderr)
     
     isotherm_data = {
+        'model_backend': backend,
+        'model_path': model_path,
         'temperature': temperature,
         'pressures': pressures,
         'uptakes': uptakes,
@@ -950,7 +1087,12 @@ def run_widom(
     n_trials: int = 10000,
     output_dir: str = 'results',
     hf_token: Optional[str] = None,
-    gpu_id: Union[int, str] = 0
+    gpu_id: Union[int, str] = 0,
+    backend: Optional[str] = None,
+    restart_interval: int = 1000,
+    energy_only: bool = False,
+    neighbor_backend: Optional[str] = None,
+    dtype: str = 'float64',
 ) -> Dict[str, Any]:
     """
     Run Widom insertion calculation for estimating Henry's constants and adsorption energies.
@@ -973,6 +1115,10 @@ def run_widom(
         Path to the MLIP model file (required).
         Can be a local path or a Hugging Face URI (e.g., "hf://your-org/your-repo").
         When using the ``hf://`` scheme, files are downloaded and cached automatically.
+    backend : str, optional
+        Explicit model backend. Use ``nequip`` or ``sevennet`` for the
+        foundation-model benchmark. If omitted, unambiguous filenames are
+        inferred before falling back to installed-backend detection.
     output_dir : str, optional
         Directory to save results (default: 'results')
     hf_token : str, optional
@@ -1010,10 +1156,8 @@ def run_widom(
         n_gpus = 0
         _print_warning("No GPUs available, using CPU")
     
-    # Detect backend
-    backend = _detect_backend()
-    
     model_path, hf_repo_id, hf_model_filename, is_hf = _resolve_model_spec(model_path)
+    backend = _detect_backend(backend=backend, model_path=model_path)
     
     _print_subsection("Model Configuration")
     
@@ -1060,6 +1204,9 @@ def run_widom(
                 )
         else:
             _print_info("Model Status", f"Using local model at {model_path}")
+
+    if model_path is not None:
+        model_path = str(Path(model_path).expanduser().resolve())
     
     _print_subsection("Structure Loading")
     if not os.path.exists(adsorbent_path):
@@ -1118,7 +1265,9 @@ def run_widom(
     _print_info("Backend", backend)
     
     # Load model
-    model = _load_model(model_path, device=device, backend=backend)
+    model = _load_model(model_path, device=device, backend=backend,
+                        energy_only=energy_only, neighbor_backend=neighbor_backend,
+                        dtype=dtype)
     
     # Ensure output directory exists
     os.makedirs(output_dir, exist_ok=True)
@@ -1131,7 +1280,8 @@ def run_widom(
         T=temperature,
         device=device,
         vdw_radii=vdw_radii,
-        output_dir=output_dir
+        output_dir=output_dir,
+        restart_interval=restart_interval
     )
     
     # Run simulation
@@ -1153,6 +1303,11 @@ def run_widom(
             'valid_insertions': widom.stats['valid_insertions'],
             'vdw_overlaps': widom.stats['vdw_overlaps']
         }
+
+    widom_data['model_backend'] = backend
+    widom_data['model_path'] = model_path
+    with open(results_file, 'w') as f:
+        json.dump(widom_data, f, indent=4)
     
     _print_section_header("Results Summary")
     _print_info("Temperature", f"{widom_data.get('temperature', temperature)} K")
@@ -1213,10 +1368,29 @@ Examples:
                         help='Number of production steps (default: 20000)')
     parser.add_argument('--model', type=str, required=True,
                         help='Path to MLIP model file (required). Can be a local path or Hugging Face URI (e.g., hf://your-org/your-repo).')
+    parser.add_argument('--backend', choices=BACKEND_CHOICES, default='auto',
+                        help='MLIP backend (default: infer from model path, then auto-detect)')
     parser.add_argument('--hf-token', type=str, default=None,
                         help='Hugging Face authentication token (optional, uses cached token if available)')
     parser.add_argument('--output-dir', type=str, default='results',
                         help='Output directory for results (default: results)')
+    parser.add_argument('--profile', action='store_true',
+                        help='Print a per-component timing breakdown (model call, overlap '
+                             'pre-screen, logging, restart writes) instead of only s/step.')
+    parser.add_argument('--restart-interval', type=int, default=None,
+                        help='Trials/steps between restart checkpoints. Writing every '
+                             'accepted move (the old behaviour) costs ~1.5 ms/step and '
+                             'gigabytes of JSON. Default: 10000 for GCMC, 1000 for Widom.')
+    parser.add_argument('--energy-only', action='store_true',
+                        help='Skip force evaluation. Monte Carlo never uses forces; this is '
+                             'typically 2-4x faster and leaves results unchanged.')
+    parser.add_argument('--neighbor-backend', choices=['ase', 'matscipy'], default=None,
+                        help='Neighbour-list implementation where the backend supports it '
+                             '(NequIP). matscipy is 2-3x faster than the ASE default.')
+    parser.add_argument('--dtype', choices=['float32', 'float64'], default='float64',
+                        help='Precision for backends exposing it (MACE). float32 is ~2x '
+                             'faster with rounding far below thermal energy, but changes '
+                             'numerical output, so float64 remains the default.')
     parser.add_argument('--checkpoint-interval', type=int, default=10000,
                         help='Interval for saving checkpoints (default: 10000)')
     parser.add_argument('--write-trajectory', action='store_true',
@@ -1291,12 +1465,19 @@ def main() -> None:
             n_equilibration_steps=args.n_equil,
             n_production_steps=args.n_prod,
             model_path=args.model,
+            backend=args.backend,
             output_dir=args.output_dir,
             hf_token=args.hf_token,
             checkpoint_interval=args.checkpoint_interval,
             write_trajectory=args.write_trajectory,
             trajectory_interval=args.trajectory_interval,
-            overwrite_checkpoints = args.overwrite_checkpoints
+            overwrite_checkpoints = args.overwrite_checkpoints,
+            restart_interval=(args.restart_interval
+                              if args.restart_interval is not None else 10000),
+            energy_only=args.energy_only,
+            neighbor_backend=args.neighbor_backend,
+            dtype=args.dtype,
+            profile=args.profile,
         )
     except Exception as e:
         print(f"\nERROR: {e}", file=sys.stderr)
@@ -1305,4 +1486,3 @@ def main() -> None:
 
 
 # CLI entry point is in mlip_mc.cli
-

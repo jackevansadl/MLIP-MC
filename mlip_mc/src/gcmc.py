@@ -2,6 +2,7 @@ import os
 import json
 import sys
 import struct
+import time
 import traceback
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
@@ -11,7 +12,13 @@ from ase import Atoms
 from ase.io import read, write
 from ase import units as ase_units
 from ase.units import bar
-from .utilities import _random_rotation, random_position, vdw_overlap
+from .utilities import (
+    BufferedEventLog,
+    OverlapChecker,
+    _random_rotation,
+    random_position,
+    vdw_overlap,
+)
 
 
 # Constants
@@ -63,9 +70,18 @@ class MLP_GCMC:
     potentials to study gas adsorption in porous materials.
     """
     
-    def __init__(self, model, atoms_frame, atoms_ads, T, P, fugacity, device, vdw_radii, debug=False, output_dir='results', restart_prefix=None, n_equilibration_steps=None, n_production_steps=None, checkpoint_interval=10000, write_trajectory=False, trajectory_interval=100, overwrite_checkpoints=False):
+    def __init__(self, model, atoms_frame, atoms_ads, T, P, fugacity, device, vdw_radii, debug=False, output_dir='results', restart_prefix=None, n_equilibration_steps=None, n_production_steps=None, checkpoint_interval=10000, write_trajectory=False, trajectory_interval=100, overwrite_checkpoints=False, energy_reference='total', restart_interval=1, profile=False):
         # Note: restart_prefix is kept for backward compatibility but not used
         self.model = model
+        if energy_reference not in ('total', 'interaction'):
+            raise ValueError("energy_reference must be 'total' or 'interaction'")
+        # Some finetuned models predict interaction energies directly. Their
+        # isolated-molecule prediction is not a total-energy reference and
+        # must not be subtracted from insertion/deletion energy differences.
+        self.energy_reference = energy_reference
+        if restart_interval < 1:
+            raise ValueError("restart_interval must be positive")
+        self.restart_interval = restart_interval
         self.atoms_frame = atoms_frame
         self.n_frame = len(self.atoms_frame)
         self.atoms_ads = atoms_ads
@@ -79,6 +95,7 @@ class MLP_GCMC:
         self.boltzmann = ase_units.kB
         self.beta = 1 / (self.boltzmann * T)
         self.Z_ads = 0
+        self.initial_interaction_energy = 0.0
         self.insertion_rejected_due_to_vdw = 0
         self.insertion_rejected_due_to_acceptance = 0
         self.insertion_accepted_due_to_acceptance_100 = 0
@@ -106,6 +123,7 @@ class MLP_GCMC:
         self._restart_n_equil_completed = 0
         self._restart_n_prod_completed = 0
         self._restart_iteration = -1
+        self._restart_random_state = None
 
         self.moves = {
             'insertion': {'attempted': 0, 'accepted': 0},
@@ -116,7 +134,51 @@ class MLP_GCMC:
         
         # Initialize binary log file path
         self.log_file_path = Path(self.output_dir) / f"log_{self.P/bar:.4f}bar.bin"
+        self._log = BufferedEventLog(self.log_file_path)
+        # Rigid framework: build the overlap acceleration structure once.
+        self._overlap = OverlapChecker(self.atoms_frame, self.vdw, self.atoms_ads)
+        # Opt-in per-component timing. Table 1-style "s/step" numbers hide
+        # whether the model call, the overlap pre-screen, or disk I/O dominates.
+        self.profile = profile
+        self._timing = {k: [0, 0.0] for k in
+                        ('model', 'overlap', 'trial_build', 'log', 'restart', 'checkpoint')}
 
+
+    def _timed_overlap(self, *args) -> bool:
+        if not self.profile:
+            return self._overlap(*args)
+        started = time.perf_counter()
+        result = self._overlap(*args)
+        self._tick('overlap', started)
+        return result
+
+    def _tick(self, key: str, started: float) -> None:
+        """Accumulate call count and elapsed seconds for one component."""
+        entry = self._timing[key]
+        entry[0] += 1
+        entry[1] += time.perf_counter() - started
+
+    def timing_report(self) -> Dict[str, Any]:
+        """Per-component call counts and mean microseconds per call."""
+        return {
+            key: {'calls': calls, 'total_s': total,
+                  'mean_us': (total / calls * 1e6) if calls else 0.0}
+            for key, (calls, total) in self._timing.items()
+        }
+
+    def _print_timing(self, attempted_steps: int) -> None:
+        """Print the per-component breakdown behind the aggregate s/step."""
+        report = self.timing_report()
+        accounted = sum(v['total_s'] for v in report.values())
+        print("\n--- Per-component timing ---")
+        print(f"{'component':12s} {'calls':>10s} {'mean us':>10s} {'total s':>10s} {'us/step':>9s}")
+        for key, value in report.items():
+            per_step = value['total_s'] / attempted_steps * 1e6 if attempted_steps else 0.0
+            print(f"{key:12s} {value['calls']:10d} {value['mean_us']:10.1f} "
+                  f"{value['total_s']:10.2f} {per_step:9.1f}")
+        print(f"{'accounted':12s} {'':10s} {'':10s} {accounted:10.2f} "
+              f"{accounted / attempted_steps * 1e6 if attempted_steps else 0:9.1f}")
+        print("---------------------------\n")
 
     def _debug_print(self, message: str, accepted: bool) -> None:
         """Print debug message if debug mode is enabled."""
@@ -250,10 +312,9 @@ class MLP_GCMC:
             Atomic structure at this step
         """
         n_atoms = len(atoms)
-        
-        with open(self.log_file_path, "ab") as f:
-            # Write header: step, uptake, interaction_energy, total_energy, n_atoms
-            f.write(struct.pack("iiddi", step, int(uptake), float(interaction_energy), float(total_energy), n_atoms))
+        self._log.write(struct.pack(
+            "iiddi", step, int(uptake), float(interaction_energy), float(total_energy), n_atoms
+        ))
 
     def _write_trajectory_xyz(self, atoms: Atoms) -> None:
         """Append trajectory snapshot to XYZ file."""
@@ -354,7 +415,14 @@ class MLP_GCMC:
             n_equil_completed = None
             n_prod_completed = None
         
+        # Logged events must reach disk before the counter that claims them.
+        self._log.flush()
+
+        rng = np.random.get_state()
         restart_data = {
+            'energy_reference': self.energy_reference,
+            'initial_interaction_energy_eV': self.initial_interaction_energy,
+            'numpy_random_state': [rng[0], rng[1].tolist(), rng[2], rng[3], rng[4]],
             'Z_ads': self.Z_ads,
             'n_equil': self.n_equilibration_steps,
             'n_equil_completed': n_equil_completed,
@@ -392,8 +460,15 @@ class MLP_GCMC:
                 atoms = read(restart_xyz)
                 with open(restart_json, 'r') as f:
                     restart_data = json.load(f)
+
+                if restart_data.get('energy_reference', 'total') != self.energy_reference:
+                    raise ValueError("Cannot restart with a different energy reference")
                 
                 self.Z_ads = restart_data.get('Z_ads', 0)
+                self.initial_interaction_energy = restart_data.get('initial_interaction_energy_eV', 0.0)
+                rng = restart_data.get('numpy_random_state')
+                if rng is not None:
+                    self._restart_random_state = (rng[0], np.asarray(rng[1], dtype=np.uint32), rng[2], rng[3], rng[4])
                 self.moves = restart_data.get('moves', self.moves)
                 
                 rejections = restart_data.get('rejections', {})
@@ -412,7 +487,7 @@ class MLP_GCMC:
                 self._restart_n_prod_completed = n_prod_completed
                 
                 total_steps_completed = n_equil_completed + n_prod_completed
-                self._restart_iteration = total_steps_completed - 1 if total_steps_completed > 0 else 0
+                self._restart_iteration = total_steps_completed - 1
                 
                 if self.n_equilibration_steps is not None and self.n_production_steps is not None:
                     print(f"--- Restarting simulation from restart info, Z_ads = {self.Z_ads} ---")
@@ -431,9 +506,7 @@ class MLP_GCMC:
             print("--- No valid restart files found in restart directory. Starting new simulation. ---")
             return None
         except Exception as e:
-            print(f"--- Error loading restart files: {e}. Starting new simulation. ---", file=sys.stderr)
-            traceback.print_exc()
-            return None
+            raise RuntimeError(f"Cannot safely resume GCMC from {restart_dir}: {e}") from e
 
 
     def _print_statistics(self):
@@ -475,6 +548,7 @@ class MLP_GCMC:
     ) -> None:
         """Save uptake and energy data to a JSON file."""
         results_data = {
+            'sampling_basis': 'accepted_transitions',
             'uptake': uptake,
             'interaction_energy': interaction_energy,
             'total_energy': total_energy
@@ -523,30 +597,53 @@ class MLP_GCMC:
             self._restart_iteration = -1
             self._restart_n_equil_completed = 0
             self._restart_n_prod_completed = 0
+        elif self.log_file_path.exists():
+            # Interval checkpoints may precede the last logged transition if
+            # a job was interrupted. Discard uncheckpointed events before
+            # continuing from the saved state and random-number stream.
+            from .gcmc_statistics import EVENT_DTYPE
+            if self.log_file_path.stat().st_size % EVENT_DTYPE.itemsize:
+                raise ValueError(f"Incomplete binary event log: {self.log_file_path}")
+            events = np.fromfile(self.log_file_path, dtype=EVENT_DTYPE)
+            resets = np.flatnonzero(np.diff(events['step']) <= 0)
+            current = events[resets[-1] + 1:] if resets.size else events
+            completed = self._restart_n_equil_completed + self._restart_n_prod_completed
+            current = current[current['step'] <= completed]
+            if len(current) != len(events):
+                current.tofile(self.log_file_path)
 
         atoms.calc = self.model
         e = atoms.get_potential_energy()
         interaction_E = 0
-        # for interaction energy, need to know enegry of initial framework and adsorbates in the cell
-        atoms_ads_cell = self.atoms_ads.copy()
-        atoms_ads_cell.calc = self.model
-        # put adsorbate into the framework cell without scaling its internal coordinates
-        atoms_ads_cell.set_cell(self.cell, scale_atoms=False)
-        atoms_ads_cell.set_pbc(True)
-        # place the adsorbate at a random position inside the cell
-        positions = atoms_ads_cell.get_positions()
-        positions = random_position(positions, self.cell)
-        atoms_ads_cell.set_positions(positions)
-        print(f'pbc: {atoms_ads_cell.pbc}, cell: {atoms_ads_cell.cell}')
-        
-        adsorbate_E = atoms_ads_cell.get_potential_energy()
+        if self.energy_reference == 'interaction':
+            framework_E = adsorbate_E = 0.0
+        else:
+            # Total-energy models need empty-framework and isolated-guest references.
+            atoms_ads_cell = self.atoms_ads.copy()
+            atoms_ads_cell.calc = self.model
+            # put adsorbate into the framework cell without scaling its internal coordinates
+            atoms_ads_cell.set_cell(self.cell, scale_atoms=False)
+            atoms_ads_cell.set_pbc(True)
+            # place the adsorbate at a random position inside the cell
+            positions = atoms_ads_cell.get_positions()
+            positions = random_position(positions, self.cell)
+            atoms_ads_cell.set_positions(positions)
+            print(f'pbc: {atoms_ads_cell.pbc}, cell: {atoms_ads_cell.cell}')
 
-        framework = self.atoms_frame.copy()
-        framework.calc = self.model
-        framework_E = framework.get_potential_energy()
+            adsorbate_E = atoms_ads_cell.get_potential_energy()
+
+            framework = self.atoms_frame.copy()
+            framework.calc = self.model
+            framework_E = framework.get_potential_energy()
 
         # Calculate initial interaction energy
         interaction_E = e_interaction_of_adsorption(e, framework_E, adsorbate_E, self.Z_ads)
+        if self._restart_iteration < 0:
+            self.initial_interaction_energy = interaction_E
+        elif self._restart_random_state is not None:
+            # Reference-energy evaluations may draw random positions. Restore
+            # the MC stream afterwards so a restart continues the saved chain.
+            np.random.set_state(self._restart_random_state)
 
         print(f'framework E: {framework_E}, adsorbate_E: {adsorbate_E}, initial interaction E: {interaction_E}')
 
@@ -584,22 +681,22 @@ class MLP_GCMC:
                 pos[-self.n_ads:] = random_position(pos[-self.n_ads:], atoms_trial.get_cell())
                 atoms_trial.set_positions(pos)
 
-                if vdw_overlap(atoms_trial, self.vdw, self.n_frame, self.n_ads, self.Z_ads-1):
+                if self._timed_overlap(atoms_trial, self.vdw, self.n_frame, self.n_ads, self.Z_ads-1):
                     e_trial = HIGH_ENERGY
                     self.insertion_rejected_due_to_vdw += 1
                 else:
                     atoms_trial.calc = self.model
+                    _t = time.perf_counter()
                     e_trial = atoms_trial.get_potential_energy()
-
-                    adsorbate = atoms_trial[-self.n_ads:]
-                    adsorbate.calc = self.model
-                    ads_energy = adsorbate.get_potential_energy()
+                    if self.profile:
+                        self._tick('model', _t)
 
                 initial_int_E = e_interaction_of_adsorption(e, framework_E, adsorbate_E, self.Z_ads - 1)
                 final_int_E = e_interaction_of_adsorption(e_trial, framework_E, adsorbate_E, self.Z_ads)
 
                 if self._insertion_acceptance(final_int_E, initial_int_E):
-                    atoms = atoms_trial.copy()
+                    atoms_trial.calc = None
+                    atoms = atoms_trial
                     e = e_trial
                     interaction_E = final_int_E
                     # self.moves['insertion']['accepted'] += 1
@@ -616,13 +713,17 @@ class MLP_GCMC:
                     self.Z_ads -= 1
                     del atoms_trial[self.n_frame + self.n_ads*i_ads : self.n_frame + self.n_ads*(i_ads+1)]
                     atoms_trial.calc = self.model
+                    _t = time.perf_counter()
                     e_trial = atoms_trial.get_potential_energy()
+                    if self.profile:
+                        self._tick('model', _t)
 
                     initial_int_E = e_interaction_of_adsorption(e, framework_E, adsorbate_E, self.Z_ads + 1)
                     final_int_E = e_interaction_of_adsorption(e_trial, framework_E, adsorbate_E, self.Z_ads)
 
                     if self._deletion_acceptance(final_int_E, initial_int_E):
-                        atoms = atoms_trial.copy()
+                        atoms_trial.calc = None
+                        atoms = atoms_trial
                         e = e_trial
                         interaction_E = final_int_E
                         # self.moves['deletion']['accepted'] += 1
@@ -641,14 +742,18 @@ class MLP_GCMC:
                         TRANSLATION_STEP * (np.random.rand(3) - 0.5)
                     )
                     atoms_trial.set_positions(pos)
-                    if vdw_overlap(atoms_trial, self.vdw, self.n_frame, self.n_ads, i_ads):
+                    if self._timed_overlap(atoms_trial, self.vdw, self.n_frame, self.n_ads, i_ads):
                         e_trial = HIGH_ENERGY 
                     else:
                         atoms_trial.calc = self.model
-                        e_trial = atoms_trial.get_potential_energy() 
+                        _t = time.perf_counter()
+                        e_trial = atoms_trial.get_potential_energy()
+                        if self.profile:
+                            self._tick('model', _t) 
                     acc = min(1, np.exp(-self.beta*(e_trial-e)))
                     if acc > np.random.rand():
-                        atoms = atoms_trial.copy()
+                        atoms_trial.calc = None
+                        atoms = atoms_trial
                         interaction_E = e_trial - framework_E - self.Z_ads * adsorbate_E
                         e = e_trial
                         self.moves['translation']['accepted'] += 1
@@ -668,14 +773,18 @@ class MLP_GCMC:
                         circlefrac=ROTATION_CIRCLEFRAC
                     )
                     atoms_trial.set_positions(pos)
-                    if vdw_overlap(atoms_trial, self.vdw, self.n_frame, self.n_ads, i_ads):
+                    if self._timed_overlap(atoms_trial, self.vdw, self.n_frame, self.n_ads, i_ads):
                         e_trial = HIGH_ENERGY 
                     else:
                         atoms_trial.calc = self.model
-                        e_trial = atoms_trial.get_potential_energy() 
+                        _t = time.perf_counter()
+                        e_trial = atoms_trial.get_potential_energy()
+                        if self.profile:
+                            self._tick('model', _t) 
                     acc = min(1, np.exp(-self.beta*(e_trial-e)))
                     if acc > np.random.rand():
-                        atoms = atoms_trial.copy()
+                        atoms_trial.calc = None
+                        atoms = atoms_trial
                         interaction_E = e_trial - framework_E - self.Z_ads * adsorbate_E
                         e = e_trial
                         self.moves['rotation']['accepted'] += 1
@@ -685,14 +794,30 @@ class MLP_GCMC:
             
             # Record results for successful every step (needed for statistics and continuity)
             if success:
+                _t = time.perf_counter()
                 self._log_step_binary(current_step, self.Z_ads, interaction_E, e, atoms)
-                self._save_restart(atoms, current_step)
+                if self.profile:
+                    self._tick('log', _t)
+                if self.restart_interval == 1:
+                    _t = time.perf_counter()
+                    self._save_restart(atoms, current_step)
+                    if self.profile:
+                        self._tick('restart', _t)
                 uptake_list.append(int(self.Z_ads))
                 interaction_energy_list.append(float(interaction_E))
                 total_energy_list.append(float(e))
+
+            if self.restart_interval > 1 and current_step % self.restart_interval == 0:
+                _t = time.perf_counter()
+                self._save_restart(atoms, current_step)
+                if self.profile:
+                    self._tick('restart', _t)
                 
             if current_step % self.checkpoint_interval == 0:
+                _t = time.perf_counter()
                 self._save_history_checkpoint(atoms, current_step, self.Z_ads, interaction_E, e, self.overwrite_checkpoints)
+                if self.profile:
+                    self._tick('checkpoint', _t)
 
             if current_step % self.trajectory_interval == 0 and self.write_trajectory:
                 self._write_trajectory_xyz(atoms)
@@ -700,6 +825,7 @@ class MLP_GCMC:
 
 
         print("--- Simulation finished. Performing final save. ---")
+        self._log.close()
         total_steps_completed = iteration_offset + steps_to_run
         self._save_restart(atoms, total_steps_completed)
         
@@ -710,3 +836,5 @@ class MLP_GCMC:
         self._save_results_json(uptake_list, interaction_energy_list, total_energy_list)
         
         self._print_statistics()
+        if self.profile:
+            self._print_timing(steps_to_run)

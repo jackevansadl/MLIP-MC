@@ -79,3 +79,10 @@ coverage.xml
 # model and test outputs for development
 tests/uma-s-1p1.pt
 results/
+
+# Foundation-model artifacts are downloaded locally; provenance/checksums stay tracked.
+models/foundation/*.nequip.zip
+models/foundation/*.nequip.pt2
+models/foundation/*.nequip.pth
+models/foundation/*.pth
+revision_foundation_results/
