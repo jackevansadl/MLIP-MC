@@ -119,6 +119,9 @@ mlip_mc \\
 - `--gpu-id`: GPU device ID to use (for Widom mode, default: 0, use -1 for CPU)
 - `overwrite_checkpoints`: Specifies to overwrite checkpoint files every `--checkpoint-interval` steps (default: False)
 
+**Physics options** (see [docs/dispersion.md](docs/dispersion.md)):
+- `--dispersion`: Add a Grimme D3 correction. Most universal MLIPs are trained on undispersed PBE data (MPtrj, OMat24) and so omit the term that dominates physisorption; adding it back moved MACE-MP-0a's adsorption-energy MAE from 9.91 to 1.65 kJ/mol in our benchmark. **Changes results**, and must not be used with a model whose training data already includes dispersion (ODAC23, MACE-OFF). Requires `pip install "mlip-mc[dispersion]"`. Tune with `--dispersion-xc` (the functional the *model* was trained on), `--dispersion-damping` and `--dispersion-cutoff`.
+
 **Performance options** (all measured on Setonix MI250X; see [docs/performance.md](docs/performance.md)):
 - `--energy-only`: Skip force evaluation. Monte Carlo never uses forces, and the force pass adds a backward pass to every model call. Measured 1.19–1.55x faster end to end on GPU with bit-identical uptake. Support varies by backend.
 - `--neighbor-backend`: Neighbour-list implementation, `ase` or `matscipy`, where the backend allows a choice (NequIP). `matscipy` measured 2.4–7.3x faster with bit-identical uptake — the largest single win available here.

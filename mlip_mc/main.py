@@ -498,6 +498,52 @@ def _load_model(
     energy_only: bool = False,
     neighbor_backend: Optional[str] = None,
     dtype: str = 'float64',
+    dispersion: Union[bool, dict] = False,
+) -> Any:
+    """Load an MLIP model, optionally with a D3 dispersion correction.
+
+    All arguments but ``dispersion`` are passed to :func:`_build_calculator`;
+    see there for their meaning.
+
+    Parameters
+    ----------
+    dispersion : bool or dict, optional
+        Add Grimme D3 dispersion on top of the model. ``True`` uses
+        :data:`mlip_mc.src.dispersion.DEFAULT_D3_OPTIONS` (D3(BJ) with PBE
+        parameters, matching the MACE-MP family's training functional); a dict
+        overrides individual options.
+
+        This **changes the physics**, so it is off by default. Do not enable it
+        for a model whose training data already includes dispersion (ODAC23,
+        MACE-OFF); see ``mlip_mc/src/dispersion.py`` for the full caveats.
+    """
+    calculator = _build_calculator(
+        model_path,
+        device=device,
+        backend=backend,
+        energy_only=energy_only,
+        neighbor_backend=neighbor_backend,
+        dtype=dtype,
+    )
+    if not dispersion:
+        return calculator
+
+    from .src.dispersion import attach_dispersion
+
+    d3_device = device if device in ('cuda', 'cpu') else 'cpu'
+    options = dispersion if isinstance(dispersion, dict) else None
+    return attach_dispersion(
+        calculator, device=d3_device, dtype=dtype, options=options
+    )
+
+
+def _build_calculator(
+    model_path: str,
+    device: str,
+    backend: Optional[str] = None,
+    energy_only: bool = False,
+    neighbor_backend: Optional[str] = None,
+    dtype: str = 'float64',
 ) -> Any:
     """
     Load an MLIP model using the appropriate backend.
@@ -634,6 +680,7 @@ def run_single_pressure(
     neighbor_backend: Optional[str] = None,
     dtype: str = 'float64',
     profile: bool = False,
+    dispersion: Union[bool, dict] = False,
 ) -> None:
     """
     Run GCMC simulation for a single pressure point on a specific GPU.
@@ -697,7 +744,7 @@ def run_single_pressure(
         print(f"  [{device_str}] Using backend: {backend}")
         model = _load_model(model_path, device=device, backend=backend,
                             energy_only=energy_only, neighbor_backend=neighbor_backend,
-                            dtype=dtype)
+                            dtype=dtype, dispersion=dispersion)
         
         P = P_bar * bar
         print(f"  [{device_str}] Starting simulation at P = {P_bar:g} bar", flush=True)
@@ -796,6 +843,7 @@ def run_gcmc(
     neighbor_backend: Optional[str] = None,
     dtype: str = 'float64',
     profile: bool = False,
+    dispersion: Union[bool, dict] = False,
 ) -> Dict[str, Any]:
     """
     Run GCMC isotherm simulation for gas adsorption in a porous material.
@@ -1003,7 +1051,8 @@ def run_gcmc(
             n_equilibration_steps, n_production_steps, n_total_steps,
             gpu_id, result_queue, adsorbate_name, output_dir, checkpoint_interval, 
             write_trajectory, trajectory_interval, overwrite_checkpoints, backend,
-            restart_interval, energy_only, neighbor_backend, dtype, profile
+            restart_interval, energy_only, neighbor_backend, dtype, profile,
+            dispersion
         ))
         p.start()
         active_processes.append(p)
@@ -1093,6 +1142,7 @@ def run_widom(
     energy_only: bool = False,
     neighbor_backend: Optional[str] = None,
     dtype: str = 'float64',
+    dispersion: Union[bool, dict] = False,
 ) -> Dict[str, Any]:
     """
     Run Widom insertion calculation for estimating Henry's constants and adsorption energies.
@@ -1267,7 +1317,7 @@ def run_widom(
     # Load model
     model = _load_model(model_path, device=device, backend=backend,
                         energy_only=energy_only, neighbor_backend=neighbor_backend,
-                        dtype=dtype)
+                        dtype=dtype, dispersion=dispersion)
     
     # Ensure output directory exists
     os.makedirs(output_dir, exist_ok=True)

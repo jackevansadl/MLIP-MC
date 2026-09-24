@@ -114,6 +114,24 @@ Examples:
                         help='Write trajectory files')
     parser.add_argument('--trajectory-interval', type=int, default=100,
                         help='Interval for writing structures (default: 100)')
+    parser.add_argument('--dispersion', action='store_true',
+                        help='Add a Grimme D3 correction on top of the model. '
+                             'Most universal MLIPs are trained on undispersed '
+                             'PBE data (MPtrj, OMat24), which omits the term that '
+                             'dominates physisorption. This CHANGES RESULTS. Do '
+                             'not use it with a model whose training data already '
+                             'includes dispersion (ODAC23, MACE-OFF). Requires '
+                             'torch-dftd.')
+    parser.add_argument('--dispersion-xc', type=str, default='pbe',
+                        help='Functional whose D3 parameters to use -- the one the '
+                             'MODEL was trained on, not the one you compare '
+                             "against (default: pbe).")
+    parser.add_argument('--dispersion-damping', type=str, default='bj',
+                        choices=['bj', 'zero'],
+                        help='D3 damping function (default: bj).')
+    parser.add_argument('--dispersion-cutoff', type=float, default=None,
+                        help='D3 pair cutoff in angstrom (default: 40 Bohr, '
+                             '~21.2 A). Lower it if D3 costs more than the model.')
     parser.add_argument('--profile', action='store_true',
                         help='GCMC mode only: print a per-component timing breakdown '
                              '(model call, overlap pre-screen, logging, restart writes) '
@@ -155,6 +173,17 @@ def main() -> None:
     # Handle GPU ID for Widom mode
     gpu_id = args.gpu_id if args.gpu_id >= 0 else 'cpu'
 
+    # False when off, so the engines skip the wrapper entirely.
+    dispersion = False
+    if args.dispersion:
+        dispersion = {'xc': args.dispersion_xc,
+                      'damping': args.dispersion_damping}
+        if args.dispersion_cutoff is not None:
+            dispersion['cutoff'] = args.dispersion_cutoff
+        print(f"NOTE: D3 dispersion enabled (xc={args.dispersion_xc}, "
+              f"damping={args.dispersion_damping}). This changes energies; "
+              f"do not use it with a model already trained on dispersion-"
+              f"corrected data.", file=sys.stderr)
     
     # Run simulation based on mode
     try:
@@ -182,6 +211,7 @@ def main() -> None:
                 energy_only=args.energy_only,
                 neighbor_backend=args.neighbor_backend,
                 dtype=args.dtype,
+                dispersion=dispersion,
             )
         else:
             # GCMC mode
@@ -219,6 +249,7 @@ def main() -> None:
                 neighbor_backend=args.neighbor_backend,
                 dtype=args.dtype,
                 profile=args.profile,
+                dispersion=dispersion,
             )
     except Exception as e:
         print(f"\nERROR: {e}", file=sys.stderr)
