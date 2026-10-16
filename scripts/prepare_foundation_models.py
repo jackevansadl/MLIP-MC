@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download, verify, and optionally compile the revision foundation models."""
+"""Download, verify, and optionally compile the NequIP-OAM-L and SevenNet-0 models."""
 
 from __future__ import annotations
 

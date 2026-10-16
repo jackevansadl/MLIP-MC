@@ -7,7 +7,11 @@ from types import ModuleType
 
 import pytest
 
-from mlip_mc.main import _infer_backend_from_model_path, _load_model
+from mlip_mc.main import (
+    _infer_backend_from_model_path,
+    _load_model,
+    _resolve_orb_variant,
+)
 
 
 def test_infer_nequip_backend_from_compiled_model():
@@ -66,3 +70,89 @@ def test_load_sevennet_calculator(monkeypatch):
         "model": "SevenNet-0_11Jul2024.pth",
         "device": "cpu",
     }
+
+
+def test_infer_orb_backend_from_checkpoint_name():
+    assert _infer_backend_from_model_path(
+        "orb-v3-conservative-omol-20250820.ckpt") == "orb-models"
+    assert _infer_backend_from_model_path(
+        "orb-v3-conservative-inf-omat-20250404.ckpt") == "orb-models"
+
+
+def test_orb_variant_resolution():
+    assert _resolve_orb_variant(None, "orb-v3-conservative-omol-20250820.ckpt") == "omol"
+    assert _resolve_orb_variant(None, "orb-v3-conservative-inf-omat-20250404.ckpt") == "omat"
+    # Earlier versions always loaded OMat, so an unrecognised name keeps it.
+    assert _resolve_orb_variant(None, "weights.ckpt") == "omat"
+    assert _resolve_orb_variant(None, None) == "omat"
+    # An explicit choice wins over the filename.
+    assert _resolve_orb_variant("omat", "orb-v3-conservative-omol-20250820.ckpt") == "omat"
+    with pytest.raises(ValueError, match="Unknown ORB variant"):
+        _resolve_orb_variant("omat24", None)
+
+
+def _fake_orb_models(monkeypatch):
+    """Install stand-ins for orb_models that record which loader was used."""
+    calls = []
+
+    def make_loader(name):
+        def loader(**kwargs):
+            calls.append((name, kwargs))
+            return name
+        return loader
+
+    class FakeORBCalculator:
+        def __init__(self, model, device):
+            self.model = model
+            self.seen_info = None
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            self.seen_info = dict(atoms.info)
+
+    pretrained = ModuleType("orb_models.forcefield.pretrained")
+    pretrained.orb_v3_conservative_inf_omat = make_loader("omat")
+    pretrained.orb_v3_conservative_omol = make_loader("omol")
+    calculator = ModuleType("orb_models.forcefield.calculator")
+    calculator.ORBCalculator = FakeORBCalculator
+    forcefield = ModuleType("orb_models.forcefield")
+    forcefield.pretrained = pretrained
+    monkeypatch.setitem(sys.modules, "orb_models", ModuleType("orb_models"))
+    monkeypatch.setitem(sys.modules, "orb_models.forcefield", forcefield)
+    monkeypatch.setitem(sys.modules, "orb_models.forcefield.pretrained", pretrained)
+    monkeypatch.setitem(sys.modules, "orb_models.forcefield.calculator", calculator)
+    return calls
+
+
+def test_orb_omol_loads_omol_model_at_neutral_singlet(monkeypatch, tmp_path):
+    from ase.build import molecule
+
+    calls = _fake_orb_models(monkeypatch)
+    checkpoint = tmp_path / "orb-v3-conservative-omol-20250820.ckpt"
+    checkpoint.write_bytes(b"")
+
+    calc = _load_model(str(checkpoint), "cpu", backend="orb-models")
+    assert calls == [("omol", {"device": "cpu", "precision": "float32-high",
+                               "weights_path": str(checkpoint)})]
+
+    atoms = molecule("CO2")
+    calc.calculate(atoms)
+    assert calc.seen_info["charge"] == 0 and calc.seen_info["spin"] == 1
+
+    # Values a structure already carries are kept.
+    charged = molecule("CO2")
+    charged.info.update(charge=1, spin=2)
+    calc.calculate(charged)
+    assert calc.seen_info["charge"] == 1 and calc.seen_info["spin"] == 2
+
+
+def test_orb_omat_does_not_set_charge_or_spin(monkeypatch):
+    from ase.build import molecule
+
+    calls = _fake_orb_models(monkeypatch)
+    calc = _load_model(None, "cpu", backend="orb-models")
+    assert calls == [("omat", {"device": "cpu", "precision": "float32-high"})]
+
+    # Models not conditioned on charge and spin must not receive them.
+    atoms = molecule("CO2")
+    calc.calculate(atoms)
+    assert "charge" not in calc.seen_info and "spin" not in calc.seen_info

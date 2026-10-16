@@ -1,4 +1,4 @@
-# Foundation models for the revision benchmark
+# NequIP-OAM-L and SevenNet-0 checkpoints
 
 The binary artifacts in this directory are intentionally ignored by Git. Run
 the preparation script to reproduce them and verify their checksums:
@@ -44,23 +44,3 @@ MLIP-MC evaluates the empty framework and one isolated adsorbate with the same
 calculator and subtracts those references from every system energy. Therefore,
 backend-specific absolute atomic energy offsets cancel from the Widom and GCMC
 interaction energies.
-
-## Full revision runs
-
-The benchmark launcher preserves the archived protocol: 100,000 Widom trials
-at 273 K for all frameworks; GCMC with 100,000 equilibration plus 1,000,000
-production attempts at 273 K for all three frameworks (verified archived runtime
-setting, including Mg-MOF-74). The Setonix task manifest and capped launcher
-are in `analysis/foundation_benchmark` in the revision workspace.
-
-```bash
-python scripts/run_foundation_benchmark.py \
-  --mode widom --foundation-model nequip-oam-l --mof all
-
-python scripts/run_foundation_benchmark.py \
-  --mode gcmc --foundation-model sevennet-0 --mof all
-```
-
-Use `--dry-run` to inspect every resolved path and parameter without launching
-calculations. On a cluster where the archive lives elsewhere, pass
-`--paper-root /path/to/paper`.

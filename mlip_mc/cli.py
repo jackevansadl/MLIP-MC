@@ -11,7 +11,7 @@ import argparse
 import multiprocessing as mp
 import traceback
 from typing import Union, List
-from .main import BACKEND_CHOICES, run_gcmc, run_widom
+from .main import BACKEND_CHOICES, ORB_VARIANTS, run_gcmc, run_widom
 
 
 def parse_pressures(pressure_str: str) -> Union[float, List[float]]:
@@ -102,6 +102,11 @@ Examples:
                         help='Path to MLIP model file (required). Can be a local path or Hugging Face URI (e.g., hf://your-org/your-repo).')
     parser.add_argument('--backend', choices=BACKEND_CHOICES, default='auto',
                         help='MLIP backend (default: infer from model path, then auto-detect)')
+    parser.add_argument('--orb-variant', choices=ORB_VARIANTS, default=None,
+                        help='ORB-v3 model: omat (orb-v3-conservative-inf-omat) or omol '
+                             '(orb-v3-conservative-omol, run at total charge 0 and spin '
+                             'multiplicity 1). Default: omol if the checkpoint name '
+                             'contains "omol", otherwise omat.')
     parser.add_argument('--hf-token', type=str, default=None,
                         help='Hugging Face authentication token (optional, uses cached token if available)')
     parser.add_argument('--output-dir', type=str, default='results',
@@ -212,6 +217,7 @@ def main() -> None:
                 neighbor_backend=args.neighbor_backend,
                 dtype=args.dtype,
                 dispersion=dispersion,
+                orb_variant=args.orb_variant,
             )
         else:
             # GCMC mode
@@ -250,6 +256,7 @@ def main() -> None:
                 dtype=args.dtype,
                 profile=args.profile,
                 dispersion=dispersion,
+                orb_variant=args.orb_variant,
             )
     except Exception as e:
         print(f"\nERROR: {e}", file=sys.stderr)

@@ -85,4 +85,3 @@ models/foundation/*.nequip.zip
 models/foundation/*.nequip.pt2
 models/foundation/*.nequip.pth
 models/foundation/*.pth
-revision_foundation_results/

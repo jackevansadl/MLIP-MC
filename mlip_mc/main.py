@@ -52,6 +52,10 @@ BACKEND_CHOICES = (
     "nequip",
     "sevennet",
 )
+#: ORB-v3 models: OMat (orb-v3-conservative-inf-omat) and OMol
+#: (orb-v3-conservative-omol). They differ in architecture as well as weights:
+#: the OMol model is conditioned on total charge and spin.
+ORB_VARIANTS = ("omat", "omol")
 # Cache root directory: use MLIP_MC_CACHE env var if set, otherwise ~/.cache/mlip-mc
 _cache_dir = os.environ.get("MLIP_MC_CACHE")
 if _cache_dir:
@@ -326,7 +330,58 @@ def _infer_backend_from_model_path(model_path: Optional[str]) -> Optional[str]:
         return "nequip"
     if "sevennet" in name and name.endswith(".pth"):
         return "sevennet"
+    if name.startswith(("orb-v3", "orb_v3")):
+        return "orb-models"
     return None
+
+
+def _resolve_orb_variant(
+    orb_variant: Optional[str] = None,
+    model_path: Optional[str] = None,
+) -> str:
+    """Select the ORB-v3 model: explicit choice, else the checkpoint name, else OMat.
+
+    The loader must match the checkpoint, because the OMat and OMol models
+    differ in architecture. A checkpoint whose filename contains ``omol``
+    (e.g. ``orb-v3-conservative-omol-20250820.ckpt``) selects OMol; anything
+    else keeps OMat, the only model earlier versions loaded.
+    """
+    if orb_variant is not None:
+        if orb_variant not in ORB_VARIANTS:
+            raise ValueError(
+                f"Unknown ORB variant: {orb_variant}. Choose one of: "
+                f"{', '.join(ORB_VARIANTS)}"
+            )
+        return orb_variant
+    if model_path and "omol" in Path(str(model_path)).name.lower():
+        return "omol"
+    return "omat"
+
+
+def _neutral_singlet(calc):
+    """Give every structure a total charge of 0 and spin multiplicity of 1.
+
+    ORB-v3 (OMol) is conditioned on both and refuses a structure that carries
+    neither in ``atoms.info``. MLIP-MC simulates neutral, closed-shell
+    frameworks and guests, so these are the physical values. They are set at
+    each call rather than once on the inputs, because the engines rebuild
+    structures (e.g. on restart) without ``atoms.info``; values a structure
+    already carries are kept.
+
+    Only for models that expect these values. fairchem's ODAC and OMat tasks
+    also read charge and spin, but expect their own defaults (charge 0,
+    spin 0); a spin multiplicity of 1 changes their energies.
+    """
+    original_calculate = calc.calculate
+
+    def calculate(atoms=None, *args, **kwargs):
+        if atoms is not None:
+            atoms.info.setdefault("charge", 0)
+            atoms.info.setdefault("spin", 1)
+        return original_calculate(atoms, *args, **kwargs)
+
+    calc.calculate = calculate
+    return calc
 
 
 def _detect_backend(
@@ -499,6 +554,7 @@ def _load_model(
     neighbor_backend: Optional[str] = None,
     dtype: str = 'float64',
     dispersion: Union[bool, dict] = False,
+    orb_variant: Optional[str] = None,
 ) -> Any:
     """Load an MLIP model, optionally with a D3 dispersion correction.
 
@@ -524,6 +580,7 @@ def _load_model(
         energy_only=energy_only,
         neighbor_backend=neighbor_backend,
         dtype=dtype,
+        orb_variant=orb_variant,
     )
     if not dispersion:
         return calculator
@@ -544,6 +601,7 @@ def _build_calculator(
     energy_only: bool = False,
     neighbor_backend: Optional[str] = None,
     dtype: str = 'float64',
+    orb_variant: Optional[str] = None,
 ) -> Any:
     """
     Load an MLIP model using the appropriate backend.
@@ -568,6 +626,9 @@ def _build_calculator(
         Floating-point precision for backends that expose it (MACE). ``float32``
         is roughly twice as fast; its rounding is far below thermal energy, but
         it changes numerical output so ``float64`` remains the default.
+    orb_variant : str, optional
+        ORB-v3 model, ``'omat'`` or ``'omol'``; inferred from the checkpoint
+        name when omitted (see :func:`_resolve_orb_variant`).
 
     Returns
     -------
@@ -608,26 +669,33 @@ def _build_calculator(
         from orb_models.forcefield import pretrained
         from orb_models.forcefield.calculator import ORBCalculator
 
+        variant = _resolve_orb_variant(orb_variant, model_path)
+        loader = {
+            "omat": pretrained.orb_v3_conservative_inf_omat,
+            "omol": pretrained.orb_v3_conservative_omol,
+        }[variant]
+
         # ORB models normally download pretrained weights automatically. We make
         # ``weights_path`` optional so that:
-        #   - By default, pretrained.orb_v3_conservative_inf_omat(...) handles
-        #     downloading and caching.
+        #   - By default, the pretrained loader handles downloading and caching.
         #   - If the user provides ``--model some/orb/weights.pt`` and that file
         #     exists, we pass it through as ``weights_path`` to override the
         #     default checkpoint.
         if model_path is not None and os.path.exists(model_path):
-            orbff = pretrained.orb_v3_conservative_inf_omat(
+            orbff = loader(
                 device=device,
                 precision="float32-high",
                 weights_path=model_path,
             )
         else:
-            orbff = pretrained.orb_v3_conservative_inf_omat(
+            orbff = loader(
                 device=device,
                 precision="float32-high",
             )
 
         calc = ORBCalculator(orbff, device=device)
+        if variant == "omol":
+            calc = _neutral_singlet(calc)
         return _EnergyOnlyCalculator(calc) if energy_only else calc
 
     elif backend == 'nequip':
@@ -681,6 +749,7 @@ def run_single_pressure(
     dtype: str = 'float64',
     profile: bool = False,
     dispersion: Union[bool, dict] = False,
+    orb_variant: Optional[str] = None,
 ) -> None:
     """
     Run GCMC simulation for a single pressure point on a specific GPU.
@@ -744,7 +813,7 @@ def run_single_pressure(
         print(f"  [{device_str}] Using backend: {backend}")
         model = _load_model(model_path, device=device, backend=backend,
                             energy_only=energy_only, neighbor_backend=neighbor_backend,
-                            dtype=dtype, dispersion=dispersion)
+                            dtype=dtype, dispersion=dispersion, orb_variant=orb_variant)
         
         P = P_bar * bar
         print(f"  [{device_str}] Starting simulation at P = {P_bar:g} bar", flush=True)
@@ -844,6 +913,7 @@ def run_gcmc(
     dtype: str = 'float64',
     profile: bool = False,
     dispersion: Union[bool, dict] = False,
+    orb_variant: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Run GCMC isotherm simulation for gas adsorption in a porous material.
@@ -878,9 +948,15 @@ def run_gcmc(
     checkpoint_interval : int, optional
         Interval for saving checkpoints (default: 1000)
     backend : str, optional
-        Explicit model backend. Use ``nequip`` or ``sevennet`` for the
-        foundation-model benchmark. If omitted, unambiguous filenames are
-        inferred before falling back to installed-backend detection.
+        Explicit model backend: ``fairchem``, ``mace-torch``, ``orb-models``,
+        ``nequip`` or ``sevennet``. If omitted, unambiguous filenames (NequIP,
+        SevenNet and ORB-v3 checkpoints) are inferred before falling back to
+        installed-backend detection.
+    orb_variant : str, optional
+        ORB-v3 model, ``'omat'`` (orb-v3-conservative-inf-omat) or ``'omol'``
+        (orb-v3-conservative-omol, run at total charge 0 and spin
+        multiplicity 1). Default: ``'omol'`` if the checkpoint name contains
+        "omol", otherwise ``'omat'``. Ignored by other backends.
     
     Returns
     -------
@@ -920,6 +996,13 @@ def run_gcmc(
 
     model_path, hf_repo_id, hf_model_filename, is_hf = _resolve_model_spec(model_path)
     backend = _detect_backend(backend=backend, model_path=model_path)
+    # Resolved before a missing ORB checkpoint path is replaced by the
+    # pretrained default below, which would lose the name it is inferred from.
+    if backend == 'orb-models':
+        orb_variant = _resolve_orb_variant(orb_variant, model_path)
+    elif orb_variant is not None:
+        _print_warning(f"orb_variant is ignored by the {backend} backend")
+        orb_variant = None
 
     _print_subsection("Model Configuration")
 
@@ -966,6 +1049,8 @@ def run_gcmc(
                 )
         else:
             _print_info("Model Status", f"Using local model at {model_path}")
+    if orb_variant is not None:
+        _print_info("ORB Variant", orb_variant)
 
     if model_path is not None:
         model_path = str(Path(model_path).expanduser().resolve())
@@ -1052,7 +1137,7 @@ def run_gcmc(
             gpu_id, result_queue, adsorbate_name, output_dir, checkpoint_interval, 
             write_trajectory, trajectory_interval, overwrite_checkpoints, backend,
             restart_interval, energy_only, neighbor_backend, dtype, profile,
-            dispersion
+            dispersion, orb_variant
         ))
         p.start()
         active_processes.append(p)
@@ -1092,6 +1177,7 @@ def run_gcmc(
     isotherm_data = {
         'model_backend': backend,
         'model_path': model_path,
+        **({'orb_variant': orb_variant} if orb_variant is not None else {}),
         'temperature': temperature,
         'pressures': pressures,
         'uptakes': uptakes,
@@ -1143,6 +1229,7 @@ def run_widom(
     neighbor_backend: Optional[str] = None,
     dtype: str = 'float64',
     dispersion: Union[bool, dict] = False,
+    orb_variant: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Run Widom insertion calculation for estimating Henry's constants and adsorption energies.
@@ -1166,9 +1253,15 @@ def run_widom(
         Can be a local path or a Hugging Face URI (e.g., "hf://your-org/your-repo").
         When using the ``hf://`` scheme, files are downloaded and cached automatically.
     backend : str, optional
-        Explicit model backend. Use ``nequip`` or ``sevennet`` for the
-        foundation-model benchmark. If omitted, unambiguous filenames are
-        inferred before falling back to installed-backend detection.
+        Explicit model backend: ``fairchem``, ``mace-torch``, ``orb-models``,
+        ``nequip`` or ``sevennet``. If omitted, unambiguous filenames (NequIP,
+        SevenNet and ORB-v3 checkpoints) are inferred before falling back to
+        installed-backend detection.
+    orb_variant : str, optional
+        ORB-v3 model, ``'omat'`` (orb-v3-conservative-inf-omat) or ``'omol'``
+        (orb-v3-conservative-omol, run at total charge 0 and spin
+        multiplicity 1). Default: ``'omol'`` if the checkpoint name contains
+        "omol", otherwise ``'omat'``. Ignored by other backends.
     output_dir : str, optional
         Directory to save results (default: 'results')
     hf_token : str, optional
@@ -1208,6 +1301,13 @@ def run_widom(
     
     model_path, hf_repo_id, hf_model_filename, is_hf = _resolve_model_spec(model_path)
     backend = _detect_backend(backend=backend, model_path=model_path)
+    # Resolved before a missing ORB checkpoint path is replaced by the
+    # pretrained default below, which would lose the name it is inferred from.
+    if backend == 'orb-models':
+        orb_variant = _resolve_orb_variant(orb_variant, model_path)
+    elif orb_variant is not None:
+        _print_warning(f"orb_variant is ignored by the {backend} backend")
+        orb_variant = None
     
     _print_subsection("Model Configuration")
     
@@ -1254,6 +1354,8 @@ def run_widom(
                 )
         else:
             _print_info("Model Status", f"Using local model at {model_path}")
+    if orb_variant is not None:
+        _print_info("ORB Variant", orb_variant)
 
     if model_path is not None:
         model_path = str(Path(model_path).expanduser().resolve())
@@ -1317,7 +1419,7 @@ def run_widom(
     # Load model
     model = _load_model(model_path, device=device, backend=backend,
                         energy_only=energy_only, neighbor_backend=neighbor_backend,
-                        dtype=dtype, dispersion=dispersion)
+                        dtype=dtype, dispersion=dispersion, orb_variant=orb_variant)
     
     # Ensure output directory exists
     os.makedirs(output_dir, exist_ok=True)
@@ -1356,6 +1458,8 @@ def run_widom(
 
     widom_data['model_backend'] = backend
     widom_data['model_path'] = model_path
+    if orb_variant is not None:
+        widom_data['orb_variant'] = orb_variant
     with open(results_file, 'w') as f:
         json.dump(widom_data, f, indent=4)
     
@@ -1420,6 +1524,11 @@ Examples:
                         help='Path to MLIP model file (required). Can be a local path or Hugging Face URI (e.g., hf://your-org/your-repo).')
     parser.add_argument('--backend', choices=BACKEND_CHOICES, default='auto',
                         help='MLIP backend (default: infer from model path, then auto-detect)')
+    parser.add_argument('--orb-variant', choices=ORB_VARIANTS, default=None,
+                        help='ORB-v3 model: omat (orb-v3-conservative-inf-omat) or omol '
+                             '(orb-v3-conservative-omol, run at total charge 0 and spin '
+                             'multiplicity 1). Default: omol if the checkpoint name '
+                             'contains "omol", otherwise omat.')
     parser.add_argument('--hf-token', type=str, default=None,
                         help='Hugging Face authentication token (optional, uses cached token if available)')
     parser.add_argument('--output-dir', type=str, default='results',
@@ -1528,6 +1637,7 @@ def main() -> None:
             neighbor_backend=args.neighbor_backend,
             dtype=args.dtype,
             profile=args.profile,
+            orb_variant=args.orb_variant,
         )
     except Exception as e:
         print(f"\nERROR: {e}", file=sys.stderr)

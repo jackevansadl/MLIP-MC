@@ -12,10 +12,10 @@ MLIP-MC is a Python package for performing Monte Carlo simulations of gas adsorp
 
 MLIP-MC supports five MLIP backends. You must install the backend(s) you use:
 
-- **FAIRChem**: For models trained with FAIRChem (e.g., OC20, OC22 models)
-- **MACE-Torch**: For MACE models (e.g., MACE-MP models)
-- **Orbital**: For Orbital models (e.g. orb_v3_conservative_inf_omat)
-- **NequIP**: For compiled NequIP models such as NequIP-OAM
+- **FAIRChem**: For FAIRChem models such as UMA and eSEN, run with the ODAC task
+- **MACE-Torch**: For MACE models (e.g., MACE-MP-0a, MACE-MP-0b3, MACE-MPA-0)
+- **Orbital**: For ORB-v3 models, trained on OMat24 (`orb-v3-conservative-inf-omat`) or OMol25 (`orb-v3-conservative-omol`); see `--orb-variant`
+- **NequIP**: For compiled NequIP models such as NequIP-OAM-L
 - **SevenNet**: For SevenNet checkpoints such as SevenNet-0
 
 ### Install from PyPI (Recommended)
@@ -37,7 +37,12 @@ pip install "mlip-mc[mace-torch]"
 pip install "mlip-mc[orb-models]"
 ```
 
-**With both revision foundation-model backends:**
+**With NequIP or SevenNet backend:**
+```bash
+pip install "mlip-mc[nequip]"     # or "mlip-mc[sevennet]"
+```
+
+**With both, at the versions pinned for NequIP-OAM-L and SevenNet-0:**
 ```bash
 pip install "mlip-mc[foundation-models]"
 ```
@@ -54,7 +59,7 @@ Clone the repository and install locally:
 ```bash
 git clone https://github.com/jackevansadl/MLIP-MC.git
 cd MLIP-MC
-pip install ".[fairchem]"   # or ".[mace-torch]" or ".[orb-models]"
+pip install ".[fairchem]"   # or ".[mace-torch]", ".[orb-models]", ".[nequip]", ".[sevennet]"
 ```
 
 **Development mode (includes test tooling):**
@@ -110,8 +115,9 @@ mlip_mc \\
 - `--n-prod`: Number of production steps for GCMC (default: 20000)
 - `--n-trials`: Number of Widom insertion trials (default: 10000)
 - `--checkpoint-interval`: Interval for saving history checkpoints in GCMC (default: 10000)
-- `--model`: Path to MLIP model file **(required)**. Can be a local path or a Hugging Face URI (e.g., `hf://your-org/your-repo` or `hf://your-org/your-repo:model.pt`). When using the `hf://` scheme, files are automatically downloaded and cached. The model format should match your installed backend (FAIRChem `.pt` files or MACE `.model` files).
-- `--backend`: Explicit backend (`fairchem`, `mace-torch`, `orb-models`, `nequip`, or `sevennet`). The default `auto` recognizes NequIP and SevenNet filenames, then falls back to installed-backend detection.
+- `--model`: Path to MLIP model file **(required)**. Can be a local path or a Hugging Face URI (e.g., `hf://your-org/your-repo` or `hf://your-org/your-repo:model.pt`). When using the `hf://` scheme, files are automatically downloaded and cached. The file must match the backend: FAIRChem `.pt`, MACE `.model`, ORB `.ckpt`, compiled NequIP `.nequip.pt2` or `.nequip.pth`, or SevenNet `.pth`. For ORB, a path that does not exist selects the pretrained checkpoint, which orb-models downloads.
+- `--backend`: Explicit backend (`fairchem`, `mace-torch`, `orb-models`, `nequip`, or `sevennet`). The default `auto` recognizes NequIP, SevenNet and ORB-v3 filenames, then falls back to installed-backend detection.
+- `--orb-variant`: ORB-v3 model, `omat` (`orb-v3-conservative-inf-omat`) or `omol` (`orb-v3-conservative-omol`). The OMol model is conditioned on total charge and spin multiplicity and is run at 0 and 1, a neutral closed-shell system. Default: `omol` if the checkpoint name contains "omol", otherwise `omat`.
 - `--output-dir`: Output directory (default: results)
 - `--write-trajectory`: Specifies to write out simulation trajectory every `--trajectory-interval` steps (default: False)
 - `--trajectory-interval`: Interval for saving structures into trajectory file (default: 100)
@@ -131,9 +137,40 @@ mlip_mc \\
 
 **Model caching:** When using the `hf://` scheme, downloads are cached under `~/.cache/mlip-mc/<repo>/<filename>` (or a custom directory set via the `MLIP_MC_CACHE` environment variable). Subsequent runs reuse the cached file even when launched from different working directories.
 
-### NequIP-OAM and SevenNet-0 revision benchmark
+### Universal models tested with MLIP-MC
 
-Download the pinned artifacts and compile NequIP-OAM on the target simulation
+These eleven universal models were benchmarked for CO2 adsorption with MLIP-MC:
+
+| Model | `--backend` | Checkpoint | Notes |
+|---|---|---|---|
+| MACE-MP-0a | `mace-torch` | `2024-01-07-mace-128-L2_epoch-199.model` | |
+| MACE-MP-0b3 | `mace-torch` | `mace-mp-0b3-medium.model` | |
+| MACE-MPA-0 | `mace-torch` | `mace-mpa-0-medium.model` | |
+| ORB-v3 (OMat) | `orb-models` | `orb-v3-conservative-inf-omat-20250404.ckpt` | `--orb-variant omat` |
+| ORB-v3 (OMol) | `orb-models` | `orb-v3-conservative-omol-20250820.ckpt` | `--orb-variant omol` |
+| UMA-S-1.1 (ODAC) | `fairchem` | `uma-s-1p1.pt` | ODAC task |
+| UMA-S-1.2 (ODAC) | `fairchem` | `uma-s-1p2.pt` | ODAC task |
+| eSEN-S (ODAC25) | `fairchem` | `esen_sm_odac25_full.pt` | ODAC task |
+| eSEN-S (ODAC25-filt.) | `fairchem` | `esen_sm_odac25_filtered.pt` | ODAC task |
+| NequIP-OAM-L | `nequip` | `NequIP-OAM-L-0.1`, compiled for the target device | see below |
+| SevenNet-0 | `sevennet` | `SevenNet-0_11Jul2024.pth` | see below |
+
+The FAIRChem models use the ODAC task, and MLIP-MC passes them no charge or
+spin, so fairchem applies the task's defaults (charge 0, spin 0). Setting a
+spin multiplicity of 1 instead, as OMol-trained models require, changes the
+energies of the ODAC models substantially. The benchmark used
+fairchem-core 2.23.0, mace-torch 0.3.16, orb-models 0.5.5, nequip 0.18.0 and
+sevenn 0.13.0. For example, a Widom calculation with ORB-v3 (OMol):
+
+```bash
+mlip_mc --mode widom --adsorbent framework.cif --adsorbate-molecule CO2 \
+    --temperature 273 --n-trials 100000 \
+    --model orb-v3-conservative-omol-20250820.ckpt --orb-variant omol
+```
+
+### Preparing NequIP-OAM-L and SevenNet-0
+
+Download the pinned artifacts and compile NequIP-OAM-L on the target simulation
 hardware:
 
 ```bash
@@ -275,4 +312,4 @@ Much of the code in this repository is based on or derived from the work publish
 
 Additional acknowledgments:
 - Built on the ASE framework
-- Supports MLIP models from FAIRChem, MACE-Torch and Orbital
+- Supports MLIP models from FAIRChem, MACE-Torch, Orbital, NequIP and SevenNet
